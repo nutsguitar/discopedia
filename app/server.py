@@ -115,9 +115,13 @@ def parent_album(a):
             best = x
     return album_card(best) if best else None
 
+TITLE_ALIAS = {"m4300": "Led Zeppelin IV"}   # su Discogs si chiama "Untitled"
+def atitle(a):
+    return TITLE_ALIAS.get(a["id"]) or (a["title"] or "").strip()
+
 def album_card(a):
     L = leaders_of(a.get("leaders"))
-    return {"id": a["id"], "t": a["title"], "y": a["year"], "l": a.get("label"), "cv": a.get("cover"),
+    return {"id": a["id"], "t": atitle(a), "y": a["year"], "l": a.get("label"), "cv": a.get("cover"),
             "a": [x["n"] for x in L][:2], "aid": [x["id"] for x in L][:1]}
 
 def clean(n):
@@ -239,7 +243,7 @@ def api_album(p):
             if not t["composers"] and tu:
                 t["composers"] = J(tu["composers"], [])
     tr, extra = split_reissue(a, tr)
-    return {"id": a["id"], "t": a["title"], "y": a["year"], "released": a["released"], "leaders": leaders_of(a["leaders"]),
+    return {"id": a["id"], "t": atitle(a), "y": a["year"], "released": a["released"], "leaders": leaders_of(a["leaders"]),
             "label": a["label"], "catno": a["catno"], "country": a["country"], "styles": J(a["styles"], []),
             "versions": a["versions"], "studios": J(a["studios"], []), "recorded": J(a["recorded"], []),
             "sessions": J(a.get("sessions"), []), "notes": a["notes"], "cv": a.get("cover"), "covers": J(a.get("covers"), []),
@@ -276,11 +280,17 @@ def api_artist(p):
     rows = q("""SELECT DISTINCT a.*, c.kind FROM credit c JOIN album a ON a.id=c.album
                 WHERE c.person=? AND c.kind IN ('leader','musician') AND (c.comp=0 OR ?) ORDER BY a.year IS NULL, a.year""", pid, 1 if allc else 0)
     led, side, seen = [], [], set()
+    boot = (p.get("boot") or ["0"])[0] == "1"
+    nboot = 0
     lead_ids = {r["id"] for r in rows if r["kind"] == "leader"}
     for r in rows:
         if r["id"] in seen:
             continue
         seen.add(r["id"])
+        if '"Unofficial Release"' in (r.get("formats") or ""):   # bootleg
+            nboot += 1
+            if not boot:
+                continue
         (led if r["id"] in lead_ids else side).append(album_card(r))
     prod = q("""SELECT DISTINCT a.* FROM credit c JOIN album a ON a.id=c.album WHERE c.person=? AND c.kind='producer' ORDER BY a.year IS NULL, a.year""", pid)
     comp = q("""SELECT w.title, count(DISTINCT w.album) n, min(a.year) y FROM work w JOIN album a ON a.id=w.album
@@ -289,7 +299,7 @@ def api_artist(p):
         c["norm"] = norm_title(c["title"])
     pe["name"] = clean(pe["name"])
     return {"p": pe, "led": led, "side": side, "collabs": [dict(c, n=clean(c["n"])) for c in collabs(pid)],
-            "prod": [album_card(a) for a in prod], "comp": comp}
+            "prod": [album_card(a) for a in prod], "comp": comp, "nboot": nboot}
 
 def api_pair(p):
     a, b = int(p["a"][0]), int(p["b"][0])
