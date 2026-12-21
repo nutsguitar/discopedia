@@ -213,7 +213,84 @@ def api_search(p):
         r = one("""SELECT min(a.year) y0, max(a.year) y1 FROM credit c JOIN album a ON a.id=c.album
                    WHERE c.person=? AND c.kind IN ('leader','musician') AND a.year IS NOT NULL""", x["id"])
         x["y0"], x["y1"] = (r or {}).get("y0"), (r or {}).get("y1")
-    return {"albums": [album_card(a) for a in al], "people": pe}
+    out = {"albums": [album_card(a) for a in al], "people": pe}
+    try:
+        smart_search(s, out)
+    except sqlite3.Error:
+        pass
+    return out
+
+def _words(s):
+    return re.findall(r"\w+", unicodedata.normalize("NFKD", s.lower()).encode("ascii", "ignore").decode())
+
+STOPW = {"of", "the", "a", "an", "and", "in", "on", "at", "to", "for", "with", "di", "il", "la", "le", "lo", "del", "de", "el", "los", "las", "y", "e"}
+
+@lru_cache(maxsize=4096)
+def _person_named(key):
+    ws = key.split()
+    if not ws or ws[0] in STOPW or ws[-1] in STOPW or (len(ws) == 1 and len(ws[0]) < 4) or len(ws) > 4:
+        return None
+    ids = fts("fp", "pid", key, 25)
+    if ids is None:
+        ids = [r["id"] for r in q("SELECT id FROM person WHERE name LIKE ? ORDER BY n_albums DESC LIMIT 25", "%" + key + "%")]
+    best = None
+    for i in ids:
+        x = one("SELECT id, name, n_albums FROM person WHERE id=?", i)
+        if not x or (x["n_albums"] or 0) < 2:
+            continue
+        nw = _words(clean(x["name"]))
+        if len(ws) == 1:
+            ok = len(nw) >= 2 and nw[-1] == ws[0] and (x["n_albums"] or 0) >= 15   # solo cognome: 'chambers'
+        else:
+            ok = len(nw) == len(ws) and all(n == w or (k == len(ws) - 1 and len(w) >= 3 and n.startswith(w)) for k, (n, w) in enumerate(zip(nw, ws)))
+        if ok and (not best or (x["n_albums"] or 0) > best[1]):
+            best = ({"id": x["id"], "n": clean(x["name"])}, x["n_albums"] or 0)
+    return best[0] if best else None
+
+def person_named(ws):
+    return _person_named(" ".join(ws))
+
+def smart_search(s, out):
+    """'kind of blue miles davis' -> album di quell'artista; 'wynton kelly paul chambers' -> dischi insieme."""
+    parts = [p for p in re.split(r"\s*(?:,|&|\+|/|\bcon\b|\bwith\b|\band\b|\by\b|\be\b)\s*", s, flags=re.I) if p.strip()]
+    ws = _words(s)
+    if len(ws) < 2:
+        return
+    splits = []
+    if len(parts) == 2:
+        splits.append((_words(parts[0]), _words(parts[1])))
+    for i in range(1, len(ws)):
+        splits.append((ws[:i], ws[i:]))
+    # 1. due musicisti: incrocio
+    for x, y in splits:
+        if len(x) + len(y) < 2:
+            continue
+        pa = person_named(x)
+        pb = person_named(y) if pa else None
+        if pa and pb and pa["id"] != pb["id"]:
+            r = api_pair({"a": [str(pa["id"])], "b": [str(pb["id"])]})
+            if r["albums"]:
+                out["pair"] = {"a": pa, "b": pb, "albums": r["albums"][:30], "n": len(r["albums"])}
+                return
+    # 2. artista + titolo
+    for x, y in splits:
+        for who, tw in ((x, y), (y, x)):
+            pa = person_named(who)
+            if not pa or not tw:
+                continue
+            hits = []
+            for a in q("""SELECT DISTINCT a.* FROM credit c JOIN album a ON a.id=c.album
+                          WHERE c.person=? AND c.kind IN ('leader','musician') ORDER BY a.versions DESC LIMIT 3000""", pa["id"]):
+                aw = _words(atitle(a))
+                if all(any(t.startswith(w) for t in aw) for w in tw):
+                    hits.append(a)
+            if hits:
+                hits.sort(key=lambda a: ('"Unofficial Release"' in (a.get("formats") or ""), -(a["versions"] or 0)))
+                top = [album_card(a) for a in hits[:12]]
+                ids = {a["id"] for a in top}
+                out["albums"] = top + [a for a in out["albums"] if a["id"] not in ids]
+                out["by"] = pa
+                return
 
 def api_album(p):
     aid = p["id"][0]
