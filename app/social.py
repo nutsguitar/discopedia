@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS user(id INTEGER PRIMARY KEY, username TEXT UNIQUE COL
 CREATE TABLE IF NOT EXISTS sess(tok TEXT PRIMARY KEY, uid INTEGER, created INTEGER);
 CREATE TABLE IF NOT EXISTS follow(a INTEGER, b INTEGER, status TEXT, ts INTEGER, seen INTEGER DEFAULT 0, PRIMARY KEY(a,b));
 CREATE TABLE IF NOT EXISTS lib(uid INTEGER, album TEXT, card TEXT, ts INTEGER, PRIMARY KEY(uid,album));
+CREATE TABLE IF NOT EXISTS pl(uid INTEGER PRIMARY KEY, data TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS msg(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, text TEXT, ts INTEGER, read INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS block(a INTEGER, b INTEGER, PRIMARY KEY(a,b));
 CREATE TABLE IF NOT EXISTS report(id INTEGER PRIMARY KEY, a INTEGER, target INTEGER, reason TEXT, ts INTEGER);
@@ -87,6 +88,8 @@ def c():
         for col in ("ig", "fb", "web"):
             if col not in have:
                 _local.c.execute("ALTER TABLE user ADD COLUMN %s TEXT" % col)
+        _local.c.execute("UPDATE user SET inst='' WHERE inst IS NOT NULL AND inst<>''")  # campo strumento tolto
+        _local.c.commit()
     return _local.c
 
 def q(sql, *a):
@@ -111,7 +114,7 @@ def hpw(pw, salt):
 # ---------------------------------------------------------------- utenti
 def pub(u, me=None, full=False):
     """Scheda pubblica di un utente (mai email o password)."""
-    d = {"id": u["id"], "u": u["username"], "n": u["name"] or u["username"], "inst": u.get("inst") or "",
+    d = {"id": u["id"], "u": u["username"], "n": u["name"] or u["username"], "inst": "",
          "ph": bool(u.get("photo")), "priv": bool(u.get("private"))}
     if full:
         d["bio"] = u.get("bio") or ""
@@ -453,7 +456,7 @@ def find(me, p):
     if len(s) < 2:
         return {"people": []}
     like = "%" + s.replace("%", "") + "%"
-    rows = q("SELECT * FROM user WHERE username LIKE ? OR name LIKE ? OR inst LIKE ? ORDER BY length(username) LIMIT 40", like, like, like)
+    rows = q("SELECT * FROM user WHERE username LIKE ? OR name LIKE ? ORDER BY length(username) LIMIT 40", like, like)
     return {"people": [dict(pub(u), rel=rel(me, u["id"])) for u in rows if u["id"] != me and not rel(me, u["id"])["blocked"]]}
 
 def suggest(me, p):
@@ -493,7 +496,29 @@ def suggest(me, p):
                 d = pub(u)
                 d["taste"] = k
                 out.append(d)
+    if len(out) < 8:  # pochi iscritti: mostra anche chi e' appena arrivato
+        seen = {d["id"] for d in out} | mine | blocked
+        for u in q("SELECT * FROM user WHERE private=0 ORDER BY created DESC LIMIT 30"):
+            if u["id"] not in seen and len(out) < 12:
+                d = pub(u)
+                d["new"] = True
+                out.append(d)
     return {"people": out}
+
+def pls_sync(me, b):
+    """Playlist: quelle del telefono si uniscono a quelle dell'account (vince la modifica piu' recente)."""
+    need(me)
+    r = one("SELECT data FROM pl WHERE uid=?", me)
+    have = {p["id"]: p for p in json.loads(r["data"]) if isinstance(p, dict) and p.get("id")} if r else {}
+    for p in (b.get("pls") or [])[:200]:
+        if isinstance(p, dict) and p.get("id"):
+            p = {"id": str(p["id"])[:40], "n": str(p.get("n") or "")[:80], "u": int(p.get("u") or 0), "del": bool(p.get("del")),
+                 "items": [x for x in (p.get("items") or [])[:500] if isinstance(x, dict)]}
+            if p["id"] not in have or p["u"] >= have[p["id"]].get("u", 0):
+                have[p["id"]] = p
+    data = json.dumps(list(have.values()))[:3000000]
+    run("INSERT OR REPLACE INTO pl VALUES(?,?,?)", me, data, now())
+    return {"pls": list(have.values())}
 
 def feed_rows(uids, n=60):
     if not uids:
@@ -571,4 +596,4 @@ GET = {"checkname": checkname, "me": api_me, "user": user, "people": people, "fi
        "common": common, "convos": convos, "thread": thread}
 POST = {"sendcode": sendcode, "verify": verify, "signup": signup, "logout": logout, "profile": profile, "delete": delete_account,
         "follow": follow, "unfollow": unfollow, "accept": accept, "decline": decline, "block": block,
-        "unblock": unblock, "report": report, "lib": lib_sync, "send": send}
+        "unblock": unblock, "report": report, "lib": lib_sync, "send": send, "pls": pls_sync}
