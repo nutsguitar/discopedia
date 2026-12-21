@@ -295,7 +295,7 @@ def api_pair(p):
     a, b = int(p["a"][0]), int(p["b"][0])
     al = q("""SELECT DISTINCT al.* FROM credit x JOIN credit y ON x.album=y.album JOIN album al ON al.id=x.album
               WHERE x.person=? AND y.person=? AND x.kind IN ('leader','musician') AND y.kind IN ('leader','musician') AND x.comp=0
-              ORDER BY al.year""", a, b)
+              ORDER BY al.year IS NULL, al.year""", a, b)
     common = []
     if len(al) > 1:
         ids = [x["id"] for x in al]
