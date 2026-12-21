@@ -1,0 +1,10 @@
+#!/bin/bash
+# Sul server: scarica l'ultima versione di Discopedia da GitHub e la installa.
+set -e
+B=https://raw.githubusercontent.com/nutsguitar/discopedia/main/app
+cd /opt/discopedia
+for f in server.py social.py index.html manifest.json icon-180.png icon-512.png apply_catalog.py installa-server.sh; do
+  curl -fsSL "$B/$f?$(date +%s)" -o "$f.new" && mv "$f.new" "$f"
+done
+echo ">>> File aggiornati da GitHub."
+bash /opt/discopedia/installa-server.sh

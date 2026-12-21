@@ -1,0 +1,930 @@
+#!/usr/bin/env python3
+"""Discopedia: server locale. Avvio: python3 server.py   poi apri http://localhost:8000"""
+import json, os, re, sqlite3, sys, threading, urllib.error, urllib.parse, urllib.request, webbrowser
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from functools import lru_cache
+import social
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DB = os.path.join(HERE, "catalog.sqlite")
+PORT = int(os.environ.get("PORT", "8000"))
+UA = "Discopedia/0.4 ( enricolenociguitar@gmail.com )"
+local = threading.local()
+
+def db():
+    if not hasattr(local, "c"):
+        local.c = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, check_same_thread=False)
+        local.c.row_factory = sqlite3.Row
+    return local.c
+
+def q(sql, *a):
+    return [dict(r) for r in db().execute(sql, a)]
+
+def one(sql, *a):
+    r = db().execute(sql, a).fetchone()
+    return dict(r) if r else None
+
+def J(s, d=None):
+    try:
+        return json.loads(s) if s else d
+    except Exception:
+        return d
+
+GL = None
+PNAME = {}
+def glead():
+    """Gruppi a nome del leader e doppioni della stessa persona -> la persona giusta."""
+    global GL
+    if GL is None:
+        GL = {}
+        for t in ("SELECT gid, pid FROM group_lead", "SELECT a, c FROM person_alias"):
+            try:
+                GL.update(dict(db().execute(t).fetchall()))
+            except sqlite3.OperationalError:
+                pass
+    return GL
+
+def pname(pid):
+    if pid not in PNAME:
+        r = one("SELECT name FROM person WHERE id=?", pid)
+        PNAME[pid] = clean(r["name"]) if r else ""
+    return PNAME[pid]
+
+def leaders_of(raw):
+    """Gruppi a nome del leader (Grant Stewart Quartet) mostrati come il leader stesso."""
+    out, seen = [], set()
+    for x in J(raw, []):
+        pid = glead().get(x["id"], x["id"])
+        if pid in seen:
+            continue
+        seen.add(pid)
+        out.append({"id": pid, "n": pname(pid) if pid != x["id"] else clean(x["n"])})
+    return out
+
+SINGLE_D = {"Single", "7\"", "45 RPM", "78 RPM", "EP", "Maxi-Single", "10\""}
+def is_single(a):
+    try:
+        F = json.loads(a.get("formats") or "[]")
+    except Exception:
+        return False
+    d = {x for f in F for x in (f.get("d") or [])}
+    return bool(d & SINGLE_D) and not (d & {"LP", "Album", "Compilation", "Mini-Album"})
+
+ALT_RE = re.compile(r"\b(alt(ernate|ernative)?\.?\s*(take|track|version)?|take\s*\d+|incomplete|false start|breakdown|bonus|rehearsal|outtake)\b", re.I)
+def split_reissue(a, tr):
+    """Se il disco originale e' un vinile ma la scaletta viene da una ristampa in CD,
+    separa i brani aggiunti (dischi in piu', take alternative) dalla scaletta originale."""
+    try:
+        F = json.loads(a.get("formats") or "[]")
+    except Exception:
+        F = []
+    # intestazione "Bonus tracks": da li' in poi sono aggiunte delle ristampe
+    for i, t in enumerate(tr):
+        if not (t.get("dur") or "").strip() and re.search(r"bonus|not on (the )?original|previously unreleased", t["title"] or "", re.I) and i >= 2:
+            return tr[:i], [x for x in tr[i + 1:] if (x.get("dur") or "").strip() or not re.search(r"bonus", x["title"] or "", re.I)]
+    vinyl = [f for f in F if f.get("n") in ("Vinyl", "Shellac")]
+    if not vinyl or not tr or any(re.match(r"^[A-Za-z]", t.get("pos") or "") for t in tr):
+        return tr, []
+    try:
+        qty = sum(int(f.get("q") or 1) for f in vinyl)
+    except ValueError:
+        qty = 1
+    keep, extra = [], []
+    for t in tr:
+        m = re.match(r"^(\d+)[-.]", t.get("pos") or "")
+        disc = int(m.group(1)) if m else 1
+        if not (t.get("dur") or "").strip() and re.search(r"bonus", t["title"] or "", re.I):
+            continue
+        (extra if disc > qty or ALT_RE.search(t["title"] or "") else keep).append(t)
+    if len(keep) < 2:
+        return tr, []
+    return keep, extra
+
+def parent_album(a):
+    """Per un singolo: l'album dello stesso leader che contiene il brano del lato A."""
+    L = leaders_of(a.get("leaders"))
+    t = one("SELECT norm FROM track WHERE album=? AND norm IS NOT NULL ORDER BY n LIMIT 1", a["id"])
+    if not L or not t:
+        return None
+    best = None
+    for x in q("""SELECT al.* FROM track tr JOIN album al ON al.id=tr.album JOIN credit c ON c.album=al.id AND c.person=? AND c.kind='leader'
+                  WHERE tr.norm=? AND al.id<>? GROUP BY al.id""", L[0]["id"], t["norm"], a["id"]):
+        if is_single(x) or x.get("comp"):
+            continue
+        if not best or (x["versions"] or 0) > (best["versions"] or 0):
+            best = x
+    return album_card(best) if best else None
+
+def album_card(a):
+    L = leaders_of(a.get("leaders"))
+    return {"id": a["id"], "t": a["title"], "y": a["year"], "l": a.get("label"), "cv": a.get("cover"),
+            "a": [x["n"] for x in L][:2], "aid": [x["id"] for x in L][:1]}
+
+def clean(n):
+    return re.sub(r"\s\(\d+\)$", "", n or "")
+
+# ---------------------------------------------------------------- API
+# ---------------------------------------------------------------- velocita' su server piccoli
+SEARCH_DB = os.path.join(HERE, "search.sqlite")
+POOLS = {}
+
+def build_search():
+    """Indice di ricerca a parole (FTS5): costruito una volta in sottofondo, poi la ricerca e' istantanea."""
+    try:
+        if os.path.exists(SEARCH_DB) and os.path.getmtime(SEARCH_DB) >= os.path.getmtime(DB):
+            return
+        tmp = SEARCH_DB + ".tmp"
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        print("Preparo l'indice di ricerca (qualche minuto, solo la prima volta)...", flush=True)
+        s = sqlite3.connect(tmp)
+        s.execute("ATTACH ? AS c", (DB,))
+        s.executescript("""
+CREATE VIRTUAL TABLE fa USING fts5(title, aid UNINDEXED, rk UNINDEXED, tokenize='unicode61 remove_diacritics 2');
+CREATE VIRTUAL TABLE fp USING fts5(name, pid UNINDEXED, rk UNINDEXED, tokenize='unicode61 remove_diacritics 2');
+INSERT INTO fa(title,aid,rk) SELECT title,id,versions FROM c.album;
+INSERT INTO fp(name,pid,rk) SELECT name,id,n_albums FROM c.person WHERE id NOT IN (SELECT gid FROM c.group_lead);
+CREATE VIRTUAL TABLE ft USING fts5(title, norm UNINDEXED, rk UNINDEXED, tokenize='unicode61 remove_diacritics 2');
+INSERT INTO ft(title,norm,rk) SELECT title,norm,n FROM c.tune;""")
+        s.commit()
+        s.execute("DETACH c")
+        s.execute("INSERT INTO fa(fa) VALUES('optimize')")
+        s.execute("INSERT INTO fp(fp) VALUES('optimize')")
+        s.execute("INSERT INTO ft(ft) VALUES('optimize')")
+        s.commit()
+        s.close()
+        os.replace(tmp, SEARCH_DB)
+        print("Indice di ricerca pronto.", flush=True)
+    except Exception as e:
+        print("Indice di ricerca non creato:", e, flush=True)
+
+def fts_query(s):
+    words = re.findall(r"\w+", s.lower())
+    return " ".join('"%s"*' % w for w in words[:8]) if words else None
+
+def fts(table, col, s, n):
+    if not os.path.exists(SEARCH_DB):
+        return None
+    if not hasattr(local, "s"):
+        local.s = sqlite3.connect("file:%s?mode=ro" % SEARCH_DB, uri=True, check_same_thread=False)
+    qs = fts_query(s)
+    if not qs:
+        return []
+    try:
+        return [r[0] for r in local.s.execute("SELECT %s FROM %s WHERE %s MATCH ? ORDER BY CAST(rk AS INTEGER) DESC LIMIT %d" % (col, table, table, n), (qs,))]
+    except sqlite3.Error:
+        return None
+
+def build_pools():
+    """Liste pronte per Home ed Esplora: evitano di rileggere tutto il catalogo a ogni visita."""
+    try:
+        P = {}
+        P["picks"] = [r["id"] for r in q("SELECT id FROM album WHERE cover IS NOT NULL AND versions>=8 AND comp=0")]
+        P["stars"] = [dict(r, name=clean(r["name"])) for r in q("SELECT id, name, instrument FROM person WHERE n_albums >= 120 AND instrument <> ''")
+                          if not re.search(r"orchestra|quartet|quintet|trio|band|ensemble|sextet|group|\bthe\b", r["name"], re.I)]
+        P["labels"] = q("SELECT label n, count(*) k FROM album WHERE label<>'' GROUP BY label ORDER BY k DESC LIMIT 12")
+        P["stats"] = one("SELECT (SELECT count(*) FROM album) albums, (SELECT count(*) FROM person) people")
+        POOLS.update(P)  # tutto insieme: nessuna richiesta vede liste a meta'
+        print("Home ed Esplora pronte.", flush=True)
+    except Exception as e:
+        print("Liste non pronte:", e, flush=True)
+
+def warmup():
+    build_pools()
+    build_search()
+
+def api_search(p):
+    s = (p.get("q") or [""])[0].strip()
+    if len(s) < 2:
+        return {"albums": [], "people": []}
+    ids_a, ids_p = fts("fa", "aid", s, 30), fts("fp", "pid", s, 20)
+    if ids_a is not None:
+        al = [a for a in (one("SELECT * FROM album WHERE id=?", i) for i in ids_a) if a]
+        pe = [x for x in (one("SELECT id,name,instrument,n_albums FROM person WHERE id=?", i) for i in ids_p) if x]
+    else:
+        like = "%" + s.replace("%", "") + "%"
+        al = q("SELECT * FROM album WHERE title LIKE ? ORDER BY versions DESC LIMIT 30", like)
+        pe = q("SELECT id,name,instrument,n_albums FROM person WHERE name LIKE ? AND id NOT IN (SELECT gid FROM group_lead) ORDER BY n_albums DESC LIMIT 20", like)
+    for x in pe:
+        r = one("""SELECT min(a.year) y0, max(a.year) y1 FROM credit c JOIN album a ON a.id=c.album
+                   WHERE c.person=? AND c.kind IN ('leader','musician') AND a.year IS NOT NULL""", x["id"])
+        x["y0"], x["y1"] = (r or {}).get("y0"), (r or {}).get("y1")
+    return {"albums": [album_card(a) for a in al], "people": pe}
+
+def api_album(p):
+    aid = p["id"][0]
+    a = one("SELECT * FROM album WHERE id=?", aid)
+    if not a:
+        return None
+    cr = q("""SELECT c.person, c.kind, c.role, c.cat, c.tracks, p.name, p.instrument FROM credit c
+              LEFT JOIN person p ON p.id=c.person WHERE c.album=?""", aid)
+    mus, staff = {}, []
+    for c in cr:
+        if c["kind"] in ("leader", "musician") and c["person"] not in glead():
+            m = mus.setdefault(c["person"], {"id": c["person"], "n": clean(c["name"]), "r": [], "cat": c["instrument"] or "", "lead": False})
+            if c["kind"] == "leader":
+                m["lead"] = True
+            elif c["role"] and c["role"] not in m["r"]:
+                m["r"].append(c["role"] + (" (" + c["tracks"] + ")" if c["tracks"] else ""))
+                if c["cat"]:
+                    m["cat"] = c["cat"]
+        elif c["kind"] in ("producer", "engineer", "arranger", "conductor"):
+            staff.append({"id": c["person"], "n": clean(c["name"]), "r": c["role"], "k": c["kind"]})
+    tr = q("SELECT pos,title,dur,composers,norm FROM track WHERE album=? ORDER BY n", aid)
+    for t in tr:
+        t["composers"] = [clean(x) for x in J(t["composers"], [])]
+        if t.get("norm"):
+            tu = one("SELECT composers, n FROM tune WHERE norm=?", t["norm"])
+            t["v"] = tu["n"] if tu else 0
+            if not t["composers"] and tu:
+                t["composers"] = J(tu["composers"], [])
+    tr, extra = split_reissue(a, tr)
+    return {"id": a["id"], "t": a["title"], "y": a["year"], "released": a["released"], "leaders": leaders_of(a["leaders"]),
+            "label": a["label"], "catno": a["catno"], "country": a["country"], "styles": J(a["styles"], []),
+            "versions": a["versions"], "studios": J(a["studios"], []), "recorded": J(a["recorded"], []),
+            "sessions": J(a.get("sessions"), []), "notes": a["notes"], "cv": a.get("cover"), "covers": J(a.get("covers"), []),
+            "mbid": a.get("mbid"), "discogs": ("https://www.discogs.com/master/" + a["id"][1:]) if a["id"][0] == "m" else ("https://www.discogs.com/release/" + a["id"][1:]),
+            "musicians": sorted(mus.values(), key=lambda m: (not m["lead"])), "staff": staff, "tracks": tr, "extra": extra,
+            "single": is_single(a), "parent": parent_album(a) if is_single(a) else None}
+
+def collabs(pid):
+    return q("""SELECT c2.person id, p.name n, p.instrument cat, p.n_albums na, count(DISTINCT c2.album) k
+               FROM credit c1 JOIN credit c2 ON c1.album=c2.album AND c2.person<>c1.person AND c2.kind IN ('leader','musician')
+               JOIN person p ON p.id=c2.person
+               WHERE c1.person=? AND c1.kind IN ('leader','musician') AND c1.comp=0
+                 AND c2.person NOT IN (SELECT gid FROM group_lead)
+               GROUP BY c2.person ORDER BY k DESC, na DESC LIMIT 5000""", pid)
+
+def api_stars(p):
+    import random
+    if POOLS.get("stars"):
+        return {"people": random.sample(POOLS["stars"], min(14, len(POOLS["stars"])))}
+    rows = q("""SELECT id, name, instrument FROM person WHERE n_albums >= 120 AND instrument <> '' ORDER BY random() LIMIT 40""")
+    out = [dict(r, name=clean(r["name"])) for r in rows if not re.search(r"orchestra|quartet|quintet|trio|band|ensemble|sextet|group|\bthe\b", r["name"], re.I)]
+    return {"people": out[:14]}
+
+def api_artist(p):
+    pid = int(p["id"][0])
+    if not one("SELECT id FROM person WHERE id=?", pid) and pid not in glead():
+        return None
+    if pid in glead():
+        return {"redirect": glead()[pid]}
+    allc = (p.get("all") or ["0"])[0] == "1"
+    pe = one("SELECT * FROM person WHERE id=?", pid)
+    if not pe:
+        return None
+    rows = q("""SELECT DISTINCT a.*, c.kind FROM credit c JOIN album a ON a.id=c.album
+                WHERE c.person=? AND c.kind IN ('leader','musician') AND (c.comp=0 OR ?) ORDER BY a.year IS NULL, a.year""", pid, 1 if allc else 0)
+    led, side, seen = [], [], set()
+    lead_ids = {r["id"] for r in rows if r["kind"] == "leader"}
+    for r in rows:
+        if r["id"] in seen:
+            continue
+        seen.add(r["id"])
+        (led if r["id"] in lead_ids else side).append(album_card(r))
+    prod = q("""SELECT DISTINCT a.* FROM credit c JOIN album a ON a.id=c.album WHERE c.person=? AND c.kind='producer' ORDER BY a.year IS NULL, a.year""", pid)
+    comp = q("""SELECT w.title, count(DISTINCT w.album) n, min(a.year) y FROM work w JOIN album a ON a.id=w.album
+                WHERE w.name=? GROUP BY lower(w.title) ORDER BY n DESC LIMIT 400""", clean(pe["name"]))
+    for c in comp:
+        c["norm"] = norm_title(c["title"])
+    pe["name"] = clean(pe["name"])
+    return {"p": pe, "led": led, "side": side, "collabs": [dict(c, n=clean(c["n"])) for c in collabs(pid)],
+            "prod": [album_card(a) for a in prod], "comp": comp}
+
+def api_pair(p):
+    a, b = int(p["a"][0]), int(p["b"][0])
+    al = q("""SELECT DISTINCT al.* FROM credit x JOIN credit y ON x.album=y.album JOIN album al ON al.id=x.album
+              WHERE x.person=? AND y.person=? AND x.kind IN ('leader','musician') AND y.kind IN ('leader','musician') AND x.comp=0
+              ORDER BY al.year""", a, b)
+    common = []
+    if len(al) > 1:
+        ids = [x["id"] for x in al]
+        common = q("""SELECT p.id, p.name n, count(DISTINCT c.album) k FROM credit c JOIN person p ON p.id=c.person
+                      WHERE c.album IN (%s) AND c.person NOT IN (?,?) AND c.kind IN ('leader','musician')
+                      GROUP BY p.id HAVING k=? ORDER BY p.n_albums DESC LIMIT 20""" % ",".join("?" * len(ids)), *ids, a, b, len(ids))
+    return {"albums": [album_card(x) for x in al], "common": [dict(c, n=clean(c["n"])) for c in common]}
+
+def api_label(p):
+    name = p["n"][0]
+    al = q("SELECT * FROM album WHERE label=? ORDER BY year LIMIT 2000", name)
+    return {"n": name, "albums": [album_card(a) for a in al]}
+
+def api_home(p):
+    import random
+    if POOLS.get("picks") and POOLS.get("stats"):
+        picks = [a for a in (one("SELECT * FROM album WHERE id=?", i) for i in random.sample(POOLS["picks"], min(12, len(POOLS["picks"])))) if a]
+        rare = q("SELECT * FROM rare ORDER BY random() LIMIT 3") if one("SELECT name FROM sqlite_master WHERE name='rare'") else []
+        return {"picks": [album_card(a) for a in picks], "labels": POOLS["labels"], "rare": rare, "stats": POOLS["stats"]}
+    picks = q("SELECT * FROM album WHERE cover IS NOT NULL AND versions>=8 AND comp=0 ORDER BY random() LIMIT 12") or q("SELECT * FROM album ORDER BY versions DESC LIMIT 12")
+    labels = q("SELECT label n, count(*) k FROM album WHERE label<>'' GROUP BY label ORDER BY k DESC LIMIT 12")
+    rare = q("SELECT * FROM rare ORDER BY random() LIMIT 3") if one("SELECT name FROM sqlite_master WHERE name='rare'") else []
+    stats = one("SELECT (SELECT count(*) FROM album) albums, (SELECT count(*) FROM person) people")
+    return {"picks": [album_card(a) for a in picks], "labels": labels, "rare": rare, "stats": stats}
+
+WCACHE = {}
+CACHE_DB = os.path.join(HERE, "cache.sqlite")
+def cache_get(k):
+    try:
+        c = sqlite3.connect(CACHE_DB); c.execute("CREATE TABLE IF NOT EXISTS wiki(k TEXT PRIMARY KEY, v TEXT)")
+        r = c.execute("SELECT v FROM wiki WHERE k=?", (k,)).fetchone(); c.close()
+        return json.loads(r[0]) if r else None
+    except Exception:
+        return None
+def cache_put(k, v):
+    try:
+        c = sqlite3.connect(CACHE_DB); c.execute("CREATE TABLE IF NOT EXISTS wiki(k TEXT PRIMARY KEY, v TEXT)")
+        c.execute("INSERT OR REPLACE INTO wiki VALUES (?,?)", (k, json.dumps(v))); c.commit(); c.close()
+    except Exception:
+        pass
+
+def http_json(url, timeout=8):
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=timeout) as r:
+        return json.load(r)
+
+def wp_summary(lg, title):
+    try:
+        d = http_json("https://%s.wikipedia.org/api/rest_v1/page/summary/%s" % (lg, urllib.parse.quote(title.replace(" ", "_"), safe="")))
+        if d.get("type") == "standard":
+            return d
+    except Exception:
+        pass
+    return None
+
+def commons(file, width=800):
+    return "https://commons.wikimedia.org/wiki/Special:FilePath/%s?width=%d" % (urllib.parse.quote(file.replace(" ", "_")), width)
+
+
+import time, unicodedata
+def nkey(x):
+    x = unicodedata.normalize("NFKD", x or "").encode("ascii", "ignore").decode().lower()
+    x = re.sub(r"\(.*?\)|\[.*?\]", " ", x).replace("&", "and")
+    x = re.sub(r"^the\s+", "", x.strip())
+    return re.sub(r"[^a-z0-9]+", "", x)
+
+def title_ok(ours, theirs):
+    a, b = nkey(ours), nkey(theirs)
+    return len(a) >= 3 and len(b) >= 3 and (a == b or b.startswith(a) or a.startswith(b))
+
+def name_ok(ours, theirs):
+    a, b = nkey(ours), nkey(theirs)
+    return len(a) >= 3 and (a == b or a in b or b in a)
+
+def deezer(path):
+    """API pubblica di Deezer (senza chiave). Riprova se si supera il limite di richieste."""
+    for i in range(3):
+        d = http_json("https://api.deezer.com/" + path)
+        if isinstance(d, dict) and d.get("error", {}).get("code") == 4:
+            time.sleep(1.2 * (i + 1)); continue
+        return d
+    return {}
+
+def find_cover(title, lead):
+    """Copertina in alta qualità: prima Deezer, poi Apple Music. Solo se titolo e artista corrispondono."""
+    tries = ['search/album?limit=25&q=' + urllib.parse.quote('artist:"%s" album:"%s"' % (lead, title)),
+             'search/album?limit=25&q=' + urllib.parse.quote("%s %s" % (lead, title))]
+    for t in tries:
+        for r in (deezer(t).get("data") or []):
+            if title_ok(title, r.get("title")) and name_ok(lead, (r.get("artist") or {}).get("name")) and r.get("cover_xl") and "/cover//" not in r["cover_xl"]:
+                return {"u": r["cover_big"], "xl": r["cover_xl"], "src": "deezer"}
+    it = http_json("https://itunes.apple.com/search?entity=album&limit=25&term=" + urllib.parse.quote(lead + " " + title))
+    for r in it.get("results", []):
+        if title_ok(title, r.get("collectionName")) and name_ok(lead, r.get("artistName")) and r.get("artworkUrl100"):
+            u = r["artworkUrl100"]
+            return {"u": u.replace("100x100bb", "600x600bb"), "xl": u.replace("100x100bb", "1200x1200bb"), "src": "apple"}
+    return None
+
+def api_cover(p):
+    aid = p["id"][0]
+    key = "cover3|" + aid
+    hit = cache_get(key)
+    if hit is not None:
+        return hit or None
+    a = one("SELECT title, leaders FROM album WHERE id=?", aid)
+    if not a:
+        return None
+    lead = (leaders_of(a["leaders"]) or [{"n": ""}])[0]["n"]
+    # singolo "Lato A / Lato B": prima la copertina dell'album dello stesso artista con quel titolo
+    first = re.split(r"\s+/\s+", a["title"])[0].strip()
+    L = leaders_of(a["leaders"])
+    if first and L:
+        for x in q("SELECT a.cover, a.title FROM credit c JOIN album a ON a.id=c.album WHERE c.person=? AND c.kind='leader' AND a.cover IS NOT NULL AND a.id<>? ORDER BY a.versions DESC LIMIT 400", L[0]["id"], aid):
+            if nkey(x["title"]) == nkey(first) or (first != a["title"] and nkey(first) and nkey(x["title"]).startswith(nkey(first))):
+                res = {"u": x["cover"].replace("front-500", "front-250"), "xl": x["cover"]}
+                cache_put(key, res)
+                return res
+    try:
+        res = find_cover(a["title"], lead) if lead and lead != "Various" else None
+        if not res and first != a["title"] and lead and lead != "Various":
+            res = find_cover(first, lead)
+    except Exception:
+        return None  # rete non disponibile: non salvare, si riprova la prossima volta
+    cache_put(key, res or {})
+    return res
+
+def http_text(url, timeout=10):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", "Accept-Language": "en"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(600000).decode("utf-8", "replace")
+
+def our_titles(pid):
+    return [r["title"] for r in q("""SELECT DISTINCT a.title FROM credit c JOIN album a ON a.id=c.album
+                                     WHERE c.person=? AND c.kind IN ('leader','musician') AND a.comp=0 LIMIT 400""", pid)]
+
+class NetBusy(Exception):
+    pass
+
+def apple_page_photo(apple_id, ours=None):
+    """Foto ufficiale dalla pagina Apple Music: solo se è un ritratto dell'artista (AMCArtistImages), mai la copertina di un album."""
+    try:
+        h = http_text("https://music.apple.com/us/artist/%s" % apple_id)
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 429, 503):
+            raise NetBusy()
+        return None
+    url = None
+    try:  # il ritratto nell'intestazione della pagina artista
+        sd = json.loads(re.search(r'<script[^>]+id="serialized-server-data"[^>]*>(.*?)</script>', h, re.S).group(1))["data"]
+        sd = sd[0]["data"] if isinstance(sd, list) else sd
+        head = sd["sections"][0]["items"][0]
+        for k in ("artwork", "circleArtwork"):
+            u = ((head.get(k) or {}).get("dictionary") or {}).get("url")
+            if u and "AMCArtistImages" in u:
+                url = u.replace("{w}x{h}{c}.{f}", "1000x1000cc.jpg"); break
+    except Exception:
+        pass
+    if not url:
+        m = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', h) or re.search(r'<meta[^>]+content="([^"]+)"[^>]+property="og:image"', h)
+        if m and "AMCArtistImages" in m.group(1):
+            url = re.sub(r"/\d+x\d+[a-z]*(-\d+)?\.(jpg|jpeg|png|webp)$", "/1000x1000cc.jpg", m.group(1))
+    if not url:
+        return None
+    if ours is not None:
+        page = nkey(re.sub(r"<[^>]+>", " ", h))
+        if not any(len(nkey(o)) >= 5 and nkey(o) in page for o in ours):
+            return None
+    return url
+
+def spotify_photo(pid, name):
+    """Foto profilo Spotify, dal collegamento MusicBrainz (solo immagini artista, mai copertine)."""
+    pe = one("SELECT spotify FROM person WHERE id=?", pid) or {}
+    if not pe.get("spotify"):
+        return None
+    try:
+        h = http_text("https://open.spotify.com/artist/%s" % pe["spotify"])
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 429, 503):
+            raise NetBusy()
+        return None
+    m = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', h) or re.search(r'<meta[^>]+content="([^"]+)"[^>]+property="og:image"', h)
+    u = m.group(1) if m else ""
+    return u if "i.scdn.co/image/ab6761610000" in u else None
+
+def apple_photo(pid, name):
+    pe = one("SELECT apple FROM person WHERE id=?", pid) or {}
+    if pe.get("apple"):
+        return apple_page_photo(pe["apple"])  # collegamento verificato da MusicBrainz
+    try:
+        res = http_json("https://itunes.apple.com/search?entity=musicArtist&limit=10&term=" + urllib.parse.quote(name)).get("results", [])
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 429, 503):
+            raise NetBusy()
+        return None
+    ours = our_titles(pid)
+    for a in [x for x in res if nkey(x.get("artistName")) == nkey(name)][:3]:
+        ph = apple_page_photo(a["artistId"], ours)
+        if ph:
+            return ph
+    return None
+
+def deezer_photo(pid, name):
+    """Foto artista da Deezer: dal collegamento MusicBrainz, oppure cercata e accettata solo se ha un nostro album con lo stesso titolo."""
+    pe = one("SELECT deezer FROM person WHERE id=?", pid) or {}
+    if pe.get("deezer"):
+        a = deezer("artist/%s" % pe["deezer"])
+        u = a.get("picture_xl") if isinstance(a, dict) else None
+        return u if u and "/artist//" not in u else None
+    ours = our_titles(pid)
+    cands = [c for c in (deezer("search/artist?limit=10&q=" + urllib.parse.quote(name)).get("data") or [])
+             if nkey(c.get("name")) == nkey(name) and c.get("picture_xl") and "/artist//" not in c["picture_xl"]]
+    for c in cands[:3]:
+        albs = deezer("artist/%d/albums?limit=200" % c["id"]).get("data") or []
+        if any(title_ok(o, x.get("title")) for o in ours for x in albs):
+            return c["picture_xl"]
+    return None
+
+def api_wiki(p):
+    """Foto e biografia: Wikidata (collegato da MusicBrainz) e Wikipedia nella lingua scelta; ripiego sulla scheda Discogs."""
+    lang = (p.get("lang") or ["it"])[0]
+    pid = int((p.get("id") or ["0"])[0] or 0)
+    pe = one("SELECT * FROM person WHERE id=?", pid) if pid else None
+    if not pe:
+        return None
+    key = "v5|%d|%s" % (pid, lang)
+    if key in WCACHE:
+        return WCACHE[key]
+    hit = cache_get(key)
+    if hit is not None:
+        WCACHE[key] = hit or None
+        return hit or None
+    name = clean(pe["name"])
+    qid, img, title, tl, summ = pe.get("qid"), None, None, None, None
+    wurl = pe.get("wikiurl")
+    if wurl:
+        m = re.match(r"https?://(\w+)\.wikipedia\.org/wiki/(.+)$", wurl)
+        if m:
+            tl, title = m.group(1), urllib.parse.unquote(m.group(2)).replace("_", " ")
+            if not qid:
+                try:
+                    d = http_json("https://%s.wikipedia.org/w/api.php?action=query&prop=pageprops&redirects=1&format=json&titles=%s" % (tl, urllib.parse.quote(title)))
+                    for pg in d.get("query", {}).get("pages", {}).values():
+                        qid = (pg.get("pageprops") or {}).get("wikibase_item") or qid
+                except Exception:
+                    pass
+    if qid:
+        try:
+            e = http_json("https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&props=sitelinks%%7Cclaims&ids=%s" % qid)["entities"][qid]
+            p18 = e.get("claims", {}).get("P18") or []
+            if p18:
+                img = commons(p18[0]["mainsnak"]["datavalue"]["value"])
+            sl = e.get("sitelinks", {})
+            for lg in (lang, "en", "it", "es"):
+                if lg + "wiki" in sl:
+                    tl, title = lg, sl[lg + "wiki"]["title"]
+                    break
+        except Exception:
+            pass
+    if title and tl != lang and not qid:
+        try:  # stessa voce nella lingua scelta
+            d = http_json("https://%s.wikipedia.org/w/api.php?action=query&prop=langlinks&lllang=%s&redirects=1&format=json&titles=%s" % (tl, lang, urllib.parse.quote(title)))
+            for pg in d.get("query", {}).get("pages", {}).values():
+                for ll in pg.get("langlinks", []):
+                    tl, title = lang, ll["*"]
+        except Exception:
+            pass
+    if title:
+        summ = wp_summary(tl, title)
+    if not summ and not qid and not wurl:  # ultimo tentativo per nome, solo se chiaramente un musicista jazz
+        inst = {"pn": "pianist", "gt": "guitarist", "ts": "saxophonist", "as": "saxophonist", "tp": "trumpeter", "b": "bassist", "dr": "drummer", "vo": "singer", "tb": "trombonist", "vb": "vibraphonist", "og": "organist"}.get(pe.get("instrument") or "", "musician")
+        for t in (name + " (" + inst + ")", name + " (jazz musician)", name + " (musician)", name):
+            d = wp_summary("en", t)
+            if d and re.search(r"jazz", (d.get("description") or "") + d.get("extract", "")[:400], re.I):
+                summ, tl = d, "en"
+                break
+    res = {}
+    if summ:
+        res = {"x": summ.get("extract"), "u": summ["content_urls"]["desktop"]["page"], "src": "wikipedia", "lang": tl}
+        if not img:
+            img = (summ.get("originalimage") or summ.get("thumbnail") or {}).get("source")
+    elif pe.get("profile"):
+        res = {"x": pe["profile"], "u": "https://www.discogs.com/artist/%d" % pid, "src": "discogs", "lang": "en"}
+    best, busy = None, False
+    for f in (apple_photo, spotify_photo, deezer_photo):
+        try:
+            best = f(pid, name)
+        except NetBusy:
+            busy = True
+        except urllib.error.HTTPError as e:
+            busy = busy or e.code in (403, 429) or e.code >= 500
+        except (urllib.error.URLError, OSError):
+            busy = True
+        except Exception:
+            pass
+        if best:
+            break
+    if best:
+        img = best
+    elif img:
+        res["fit"] = "top"  # ritratto da Wikimedia: tieni il volto in alto
+    if img:
+        res["img"] = img
+    res = res or None
+    WCACHE[key] = res
+    if not busy and (summ or img or not (qid or wurl)):  # salva su disco solo se la rete ha risposto
+        cache_put(key, res or {})
+    return res
+
+
+def api_constellation(p):
+    """Artista al centro, i collaboratori principali e chi di loro ha suonato insieme."""
+    pid = int(p["id"][0])
+    cl = collabs(pid)[:28]
+    ids = [c["id"] for c in cl]
+    edges = []
+    if ids:
+        ph = ",".join("?" * len(ids))
+        edges = q("""WITH al AS (SELECT DISTINCT album FROM credit WHERE person=? AND kind IN ('leader','musician') AND comp=0)
+                     SELECT c1.person a, c2.person b, count(DISTINCT c1.album) k FROM al
+                     JOIN credit c1 ON c1.album=al.album JOIN credit c2 ON c2.album=al.album
+                     WHERE c1.person IN (%s) AND c2.person IN (%s) AND c1.person<c2.person
+                       AND c1.kind IN ('leader','musician') AND c2.kind IN ('leader','musician')
+                     GROUP BY c1.person, c2.person HAVING k>=2""" % (ph, ph), pid, *ids, *ids)
+    return {"nodes": [dict(c, n=clean(c["n"])) for c in cl], "edges": edges}
+
+def api_suggest(p):
+    """Se ti piace questo: album con gli stessi musicisti degli album salvati; artisti vicini a quelli visitati."""
+    saved = [x for x in (p.get("albums") or [""])[0].split(",") if x][:40]
+    seen = []  # solo dai dischi salvati, non da quello che si cerca o si apre
+    if saved:
+        for r in q("SELECT c.person, count(*) k FROM credit c JOIN person p ON p.id=c.person WHERE c.album IN (%s) AND c.kind='leader' AND c.person NOT IN (SELECT gid FROM group_lead) GROUP BY c.person ORDER BY k DESC LIMIT 15" % ",".join("?" * len(saved)), *saved):
+            seen.append(r["person"])
+    out = {"albums": [], "people": []}
+    if saved:
+        ph = ",".join("?" * len(saved))
+        mus = q("""SELECT DISTINCT c.person, p.name, c.album FROM credit c JOIN person p ON p.id=c.person
+                   WHERE c.album IN (%s) AND c.kind IN ('leader','musician') AND p.n_albums < 3000""" % ph, *saved)
+        saved_leads = {x["person"] for x in q("SELECT person FROM credit WHERE album IN (%s) AND kind='leader'" % ph, *saved)}
+        pm = {}
+        for m in mus:
+            pm.setdefault(m["person"], (clean(m["name"]), m["album"]))
+        if pm:
+            ph2 = ",".join("?" * len(pm))
+            cand = q("""SELECT c.album, group_concat(DISTINCT c.person) ps, count(DISTINCT c.person) k FROM credit c
+                        WHERE c.person IN (%s) AND c.kind IN ('leader','musician') AND c.comp=0 AND c.album NOT IN (%s)
+                        GROUP BY c.album HAVING k>=2 ORDER BY k DESC LIMIT 300""" % (ph2, ph), *pm.keys(), *saved)
+            per_lead = {}
+            titles = {a["id"]: a["title"] for a in q("SELECT id,title FROM album WHERE id IN (%s)" % ph, *saved)}
+            stitles = {t.lower() for t in titles.values()}
+            for c in cand:
+                a = one("SELECT * FROM album WHERE id=?", c["album"])
+                if a and a["title"].lower() in stitles:
+                    continue
+                if not a or a["versions"] < 2 or is_single(a):
+                    continue
+                lead = (J(a["leaders"], [{}]) or [{}])[0].get("id")
+                if per_lead.get(lead, 0) >= (1 if lead in saved_leads else 2):
+                    continue
+                per_lead[lead] = per_lead.get(lead, 0) + 1
+                ps = [int(x) for x in c["ps"].split(",")][:3]
+                card = album_card(a)
+                card["why"] = {"from": titles.get(pm[ps[0]][1], ""), "with": [pm[x][0] for x in ps]}
+                out["albums"].append(card)
+                if len(out["albums"]) >= 8:
+                    break
+    if seen:
+        tot = {}
+        for pid in seen:
+            for c in collabs(pid)[:30]:
+                if c["id"] in seen or c["id"] in glead():
+                    continue
+                t = tot.setdefault(c["id"], {"id": c["id"], "n": clean(c["n"]), "cat": c["cat"], "k": 0, "via": clean(one("SELECT name FROM person WHERE id=?", pid)["name"])})
+                t["k"] += c["k"]
+        out["people"] = sorted(tot.values(), key=lambda x: -x["k"])[:10]
+    return out
+
+
+def norm_title(t):
+    import unicodedata
+    t = unicodedata.normalize("NFKD", t or "").encode("ascii", "ignore").decode().lower()
+    t = re.sub(r"\(.*?\)|\[.*?\]", " ", t)
+    t = re.sub(r"\b(alt(ernate)?|take|version|mono|stereo|remaster(ed)?|live|edit|reprise)\b.*$", " ", t) if re.search(r"\s-\s", t) else t
+    t = t.replace("&", " and ")
+    t = re.sub(r"[^a-z0-9]+", " ", t).strip()
+    return re.sub(r"^(the|a|an) ", "", t)
+
+def api_tunes(p):
+    s = norm_title((p.get("q") or [""])[0])
+    junk = "('untitled','intro','outro','introduction','interlude','medley','blues','theme','unknown','untitled track','closing theme','opening theme','announcement','talk','improvisation','prelude','finale','coda','jam','bonus track','hidden track','silence')"
+    if len(s) < 2:
+        res = q("SELECT * FROM tune WHERE norm NOT IN %s ORDER BY n DESC LIMIT 60" % junk)
+        for r in res:
+            r["composers"] = J(r["composers"], [])
+        return {"tunes": res}
+    ids = fts("ft", "norm", s, 40)
+    if ids is not None:
+        res = [r for r in (one("SELECT * FROM tune WHERE norm=?", i) for i in ids) if r]
+    else:
+        res = q("SELECT * FROM tune WHERE norm LIKE ? ORDER BY n DESC LIMIT 40", s + "%")
+    if ids is None and len(res) < 40:
+        have = {r["norm"] for r in res}
+        res += [r for r in q("SELECT * FROM tune WHERE norm LIKE ? AND n>=2 ORDER BY n DESC LIMIT 60", "% " + s + "%") if r["norm"] not in have][:40 - len(res)]
+    for r in res:
+        r["composers"] = J(r["composers"], [])
+    return {"tunes": res}
+
+def api_tune(p):
+    n = p["n"][0]
+    tu = one("SELECT * FROM tune WHERE norm=?", n)
+    if not tu:
+        return None
+    tu["composers"] = J(tu["composers"], [])
+    rows = q("""SELECT DISTINCT a.*, t.title tt, t.dur FROM track t JOIN album a ON a.id=t.album
+                WHERE t.norm=? AND a.comp=0 ORDER BY a.year IS NULL, a.year, a.versions DESC LIMIT 4000""", n)
+    seen, out = set(), []
+    for r in rows:
+        if r["id"] in seen:
+            continue
+        seen.add(r["id"])
+        c = album_card(r); c["tt"] = r["tt"]; c["dur"] = r["dur"]
+        out.append(c)
+    return {"tune": tu, "versions": out}
+
+def api_who(p):
+    name = p["n"][0]
+    r = one("SELECT id FROM person WHERE name=? OR name LIKE ? ORDER BY n_albums DESC LIMIT 1", name, name + " (%)")
+    return r
+
+def api_links(p):
+    """Un link per tutte le piattaforme: cerca l'album su Apple Music, poi chiede a song.link gli equivalenti."""
+    aid = p["id"][0]
+    key = "links|" + aid
+    hit = cache_get(key)
+    if hit:
+        return hit
+    a = one("SELECT title, leaders FROM album WHERE id=?", aid)
+    if not a:
+        return None
+    lead = (leaders_of(a["leaders"]) or [{"n": ""}])[0]["n"]
+    res = {"page": None, "links": {}}
+    try:
+        it = http_json("https://itunes.apple.com/search?entity=album&limit=10&term=" + urllib.parse.quote(a["title"] + " " + lead))
+        norm = lambda x: re.sub(r"[^a-z0-9]+", "", (x or "").lower())
+        cand = [r for r in it.get("results", []) if norm(lead) and norm(lead) in norm(r.get("artistName"))]
+        cand.sort(key=lambda r: (norm(r.get("collectionName")) != norm(a["title"]), not norm(r.get("collectionName")).startswith(norm(a["title"]))))
+        if cand:
+            url = cand[0]["collectionViewUrl"]
+            res["links"]["Apple Music"] = url
+            od = http_json("https://api.song.link/v1-alpha.1/links?userCountry=IT&url=" + urllib.parse.quote(url, safe=""), timeout=12)
+            res["page"] = od.get("pageUrl")
+            names = {"spotify": "Spotify", "appleMusic": "Apple Music", "youtubeMusic": "YouTube Music", "youtube": "YouTube", "tidal": "Tidal", "deezer": "Deezer", "amazonMusic": "Amazon Music", "soundcloud": "SoundCloud", "pandora": "Pandora", "napster": "Napster", "anghami": "Anghami", "boomplay": "Boomplay", "audiomack": "Audiomack", "qobuz": "Qobuz"}
+            for k, v in (od.get("linksByPlatform") or {}).items():
+                if k in names and v.get("url"):
+                    res["links"][names[k]] = v["url"]
+    except Exception as e:
+        res["err"] = str(e)[:120]
+    q_ = urllib.parse.quote((a["title"] + " " + lead).strip())
+    res["links"].setdefault("Spotify", "https://open.spotify.com/search/" + q_)
+    res["links"].setdefault("Apple Music", "https://music.apple.com/search?term=" + q_)
+    res["links"].setdefault("YouTube Music", "https://music.youtube.com/search?q=" + q_)
+    if res["page"]:
+        cache_put(key, res)   # risultato completo: si tiene; altrimenti si riprova la prossima volta
+    return res
+
+@lru_cache(maxsize=200000)
+def album_leaders(aid):
+    a = one("SELECT leaders FROM album WHERE id=?", aid)
+    return tuple((x["id"], x["n"]) for x in leaders_of(a["leaders"])) if a else ()
+social.LEADERS = album_leaders
+
+ROUTES = {"search": api_search, "album": api_album, "artist": api_artist, "pair": api_pair, "label": api_label, "home": api_home, "wiki": api_wiki, "constellation": api_constellation, "suggest": api_suggest, "tunes": api_tunes, "tune": api_tune, "who": api_who, "stars": api_stars, "links": api_links, "cover": api_cover}
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def send(self, code, body, ctype, extra=()):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+    def token(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "sa_tok":
+                return v
+        return None
+    def social(self, name, method, params, body):
+        tok = self.token()
+        me = social.who(tok)
+        extra = []
+        try:
+            if name == "photo" and method == "GET":
+                ph = social.photo(int(social.arg(params, "id", "0") or 0))
+                if not ph:
+                    return self.send(404, b"", "text/plain")
+                return self.send(200, ph, "image/jpeg", [("Cache-Control", "max-age=300")])
+            if method == "GET":
+                f = social.GET.get(name)
+                data = f(me, params) if f else None
+            else:
+                f = social.POST.get(name)
+                if not f:
+                    data = None
+                elif name == "sendcode":
+                    body["_ip"] = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()
+                    data = f(me, body)
+                elif name == "logout":
+                    data = f(me, body, tok)
+                else:
+                    data = f(me, body)
+            if isinstance(data, dict) and "_login" in data:
+                t = social.new_session(data.pop("_login"))
+                extra.append(("Set-Cookie", "sa_tok=%s; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax%s" % (t, "; Secure" if os.environ.get("HTTPS") else "")))
+                me = social.who(t)
+                data = social.api_me(me, {})
+            if isinstance(data, dict) and data.pop("_logout", None):
+                extra.append(("Set-Cookie", "sa_tok=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"))
+        except social.Err as e:
+            return self.send(e.status, json.dumps({"error": e.code}).encode(), "application/json")
+        except Exception as e:
+            return self.send(500, json.dumps({"error": str(e)[:200]}).encode(), "application/json")
+        extra.append(("Cache-Control", "no-store"))
+        return self.send(200 if data is not None else 404, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8", extra)
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        if not u.path.startswith("/api/s/"):
+            return self.send(404, b"", "text/plain")
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 2_000_000:
+            return self.send(413, b"", "text/plain")
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            body = {}
+        return self.social(u.path[7:], "POST", {}, body if isinstance(body, dict) else {})
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        if u.path.startswith("/api/s/"):
+            return self.social(u.path[7:], "GET", urllib.parse.parse_qs(u.query), {})
+        if u.path.startswith("/api/"):
+            f = ROUTES.get(u.path[5:])
+            try:
+                data = f(urllib.parse.parse_qs(u.query)) if f else None
+            except Exception as e:
+                return self.send(500, json.dumps({"error": str(e)}).encode(), "application/json")
+            return self.send(200 if data is not None else 404, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+        path = "index.html" if u.path in ("/", "") else u.path.lstrip("/")
+        full = os.path.join(HERE, os.path.basename(path))
+        if not os.path.isfile(full):
+            return self.send(404, b"not found", "text/plain")
+        ctype = {".html": "text/html; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml", ".json": "application/json"}.get(os.path.splitext(full)[1], "application/octet-stream")
+        if os.path.basename(full) in ("mail.json", "catalog.sqlite", "social.sqlite", "cache.sqlite") or full.endswith(".py"):
+            return self.send(404, b"not found", "text/plain")
+        with open(full, "rb") as fh:
+            self.send(200, fh.read(), ctype)
+
+def assemble():
+    """Alla prima apertura ricompone catalog.sqlite dai pezzi compressi (catalog.part01.gz, ...)."""
+    import glob, gzip, shutil
+    man = os.path.join(HERE, "catalog.parts.txt")
+    if os.path.exists(man):
+        parts = [os.path.join(HERE, x.strip()) for x in open(man) if x.strip()]
+        parts += [man]
+    else:
+        parts = sorted(glob.glob(os.path.join(HERE, "catalog.part*.gz")))
+    if not parts:
+        return False
+    if os.path.exists(DB) and os.path.getmtime(DB) >= max(os.path.getmtime(p) for p in parts):
+        return True
+    print("Prima apertura: preparo il catalogo (qualche minuto)...", flush=True)
+    tmp = DB + ".tmp"
+    class Joined:  # i pezzi sono un unico file compresso tagliato in parti
+        def __init__(self, files):
+            self.files, self.f = list(files), None
+        def read(self, n=-1):
+            while True:
+                if self.f is None:
+                    if not self.files:
+                        return b""
+                    self.f = open(self.files.pop(0), "rb")
+                data = self.f.read(n)
+                if data:
+                    return data
+                self.f.close(); self.f = None
+    data_parts = [p for p in parts if not p.endswith(".txt")]
+    with open(tmp, "wb") as out, gzip.GzipFile(fileobj=Joined(data_parts)) as g:
+        shutil.copyfileobj(g, out, 1 << 22)
+    os.replace(tmp, DB)
+    print("Catalogo pronto.", flush=True)
+    return True
+
+def apply_patches():
+    """Aggiornamenti leggeri del catalogo (patch_*.tsv.gz): applicati una volta sola, senza riscaricare tutto."""
+    import glob, gzip
+    files = sorted(glob.glob(os.path.join(HERE, "patch_*.tsv.gz")))
+    if not files or not os.path.exists(DB):
+        return
+    c = sqlite3.connect(DB)
+    c.execute("CREATE TABLE IF NOT EXISTS _patch(name TEXT PRIMARY KEY)")
+    done = {r[0] for r in c.execute("SELECT name FROM _patch")}
+    for f in files:
+        nm = os.path.basename(f)
+        if nm in done:
+            continue
+        print("Aggiorno il catalogo (%s)..." % nm, flush=True)
+        with gzip.open(f, "rt", encoding="utf-8") as g:
+            head = g.readline().rstrip("\n").split("\t")
+            table, key, cols = head[0], head[1], head[2:]
+            have = {r[1] for r in c.execute("PRAGMA table_info(%s)" % table)}
+            for col in cols:
+                if col not in have:
+                    c.execute("ALTER TABLE %s ADD COLUMN %s TEXT" % (table, col))
+            sql = "UPDATE %s SET %s WHERE %s=?" % (table, ",".join("%s=?" % x for x in cols), key)
+            rows = []
+            for line in g:
+                v = line.rstrip("\n").split("\t")
+                rows.append([x or None for x in v[1:]] + [int(v[0])])
+            c.executemany(sql, rows)
+        c.execute("INSERT INTO _patch VALUES(?)", (nm,))
+        c.commit()
+    c.close()
+
+if __name__ == "__main__":
+    if not assemble() and not os.path.exists(DB):
+        sys.exit("Manca catalog.sqlite nella stessa cartella di server.py")
+    apply_patches()
+    threading.Thread(target=warmup, daemon=True).start()
+    print("Discopedia: apri http://localhost:%d  (Ctrl+C per fermare)" % PORT)
+    threading.Timer(1.0, lambda: webbrowser.open("http://localhost:%d" % PORT)).start()
+    ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
