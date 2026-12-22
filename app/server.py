@@ -852,7 +852,61 @@ def album_leaders(aid):
     return tuple((x["id"], x["n"]) for x in leaders_of(a["leaders"])) if a else ()
 social.LEADERS = album_leaders
 
-ROUTES = {"search": api_search, "album": api_album, "artist": api_artist, "pair": api_pair, "label": api_label, "home": api_home, "wiki": api_wiki, "constellation": api_constellation, "suggest": api_suggest, "tunes": api_tunes, "tune": api_tune, "who": api_who, "stars": api_stars, "links": api_links, "cover": api_cover}
+def api_config(p):
+    try:
+        sp = json.load(open(os.path.join(HERE, "spotify.json"))).get("client_id", "")
+    except Exception:
+        sp = ""
+    return {"spotify": sp}
+
+def api_libmeta(p):
+    """Generi, studi e artisti dei dischi salvati (per filtri e ordinamento della Libreria)."""
+    ids = [x for x in (p.get("ids") or [""])[0].split(",") if x][:2000]
+    out = {}
+    for i in range(0, len(ids), 400):
+        ch = ids[i:i + 400]
+        for a in q("SELECT id, styles, studios, leaders, year FROM album WHERE id IN (%s)" % ",".join("?" * len(ch)), *ch):
+            out[a["id"]] = {"s": J(a["styles"], [])[:3], "st": J(a["studios"], [])[:3], "a": [x["n"] for x in leaders_of(a["leaders"])][:2], "y": a["year"]}
+    return out
+
+_TJUNK = re.compile(r"\s*[\(\[][^\)\]]*(remaster|deluxe|edition|expanded|anniversary|version|mono|stereo|bonus|reissue|live)[^\)\]]*[\)\]]|\s+-\s+.*(remaster|deluxe|edition|version|anniversary).*$", re.I)
+def person_by_name(name):
+    pa = person_named(_words(name))
+    if pa:
+        return pa
+    r = one("SELECT id, name FROM person WHERE name=? COLLATE NOCASE ORDER BY n_albums DESC LIMIT 1", name.strip())
+    if not r:
+        r = one("SELECT id, name FROM person WHERE name=? COLLATE NOCASE ORDER BY n_albums DESC LIMIT 1", "The " + name.strip())
+    return {"id": r["id"], "n": clean(r["name"])} if r else None
+
+def match_one(artist, title):
+    title = _TJUNK.sub("", title or "").strip()
+    pa = person_by_name((artist or "").split(",")[0].split(" & ")[0])
+    tw = _words(title)
+    if not pa or not tw:
+        return None
+    best = None
+    for a in q("""SELECT DISTINCT a.* FROM credit c JOIN album a ON a.id=c.album
+                  WHERE c.person=? AND c.kind IN ('leader','musician') ORDER BY a.versions DESC LIMIT 3000""", pa["id"]):
+        aw = _words(atitle(a))
+        if aw == tw:
+            sc = 3
+        elif all(any(x.startswith(w) for x in aw) for w in tw) and len(aw) <= len(tw) + 3:
+            sc = 2
+        else:
+            continue
+        sc -= 1.5 if '"Unofficial Release"' in (a.get("formats") or "") else 0
+        key = (sc, a["versions"] or 0)
+        if not best or key > best[0]:
+            best = (key, a)
+    return album_card(best[1]) if best else None
+
+def api_match(p):
+    """Abbina dischi importati (Spotify, Apple Music, file) al catalogo. items = 'artista\talbum' per riga."""
+    rows = [r.split("\t") for r in (p.get("items") or [""])[0].split("\n") if "\t" in r][:40]
+    return {"res": [match_one(r[0], r[1]) for r in rows]}
+
+ROUTES = {"search": api_search, "album": api_album, "artist": api_artist, "pair": api_pair, "label": api_label, "home": api_home, "wiki": api_wiki, "constellation": api_constellation, "suggest": api_suggest, "tunes": api_tunes, "tune": api_tune, "who": api_who, "stars": api_stars, "links": api_links, "cover": api_cover, "libmeta": api_libmeta, "match": api_match, "config": api_config}
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -936,7 +990,7 @@ class H(BaseHTTPRequestHandler):
         if not os.path.isfile(full):
             return self.send(404, b"not found", "text/plain")
         ctype = {".html": "text/html; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml", ".json": "application/json"}.get(os.path.splitext(full)[1], "application/octet-stream")
-        if os.path.basename(full) in ("mail.json", "catalog.sqlite", "social.sqlite", "cache.sqlite") or full.endswith(".py"):
+        if os.path.basename(full) in ("mail.json", "spotify.json", "catalog.sqlite", "social.sqlite", "cache.sqlite") or full.endswith((".py", ".sqlite", ".log", ".sh")):
             return self.send(404, b"not found", "text/plain")
         with open(full, "rb") as fh:
             self.send(200, fh.read(), ctype)
