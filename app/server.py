@@ -122,7 +122,7 @@ def atitle(a):
 
 def album_card(a):
     L = leaders_of(a.get("leaders"))
-    return {"id": a["id"], "t": atitle(a), "y": a["year"], "l": a.get("label"), "cv": a.get("cover"),
+    return {"id": a["id"], "t": atitle(a), "y": a["year"], **({"ry": 1} if a.get("ed") else {}), "l": a.get("label"), "cv": a.get("cover"),
             "a": [x["n"] for x in L][:2], "aid": [x["id"] for x in L][:1]}
 
 def clean(n):
@@ -196,6 +196,13 @@ def build_pools():
 
 def warmup():
     build_pools()
+    try:
+        before = os.path.getmtime(DB)
+        apply_patches()
+        if os.path.getmtime(DB) != before:
+            build_pools()
+    except Exception as e:
+        print("Correzioni non applicate:", e, flush=True)
     build_search()
     build_match()
 
@@ -218,6 +225,7 @@ def api_search(p):
     out = {"albums": [album_card(a) for a in al], "people": pe}
     try:
         smart_search(s, out)
+        mono_search(s, out)
     except sqlite3.Error:
         pass
     return out
@@ -252,6 +260,30 @@ def _person_named(key):
 def person_named(ws):
     return _person_named(" ".join(ws))
 
+def mono_search(s, out):
+    """Artisti con un nome solo ('homogenic bjork', 'radiohead kid a'): titolo esatto in cima; titoli simili solo se non c'e' altro."""
+    ws = _words(s)
+    if len(ws) < 2 or out.get("pair") or out.get("by") or any(_words(a["t"]) == ws for a in out.get("albums", [])[:5]):
+        return
+    for who, tw in ((ws[-1], ws[:-1]), (ws[0], ws[1:])):
+        if len(who) < 3 or who in STOPW:
+            continue
+        hits = list(_title_by(tw, who))
+        exact = [a for a in hits if _words(atitle(a)) == tw]
+        use = hits if exact or not out.get("albums") else []
+        if use:
+            use.sort(key=lambda a: (_words(atitle(a)) != tw, '"Unofficial Release"' in (a.get("formats") or ""), -(a["versions"] or 0)))
+            top = [album_card(a) for a in use[:12]]
+            seen = {a["id"] for a in top}
+            out["albums"] = top + [a for a in out["albums"] if a["id"] not in seen]
+            return
+
+def _title_by(tw, who):
+    for i in fts("fa", "aid", " ".join(tw), 60) or []:
+        a = one("SELECT * FROM album WHERE id=?", i)
+        if a and any(_words(clean(l["n"])) == [who] or _words(l["n"])[:2] == [who, "and"] for l in leaders_of(a["leaders"])):
+            yield a
+
 def smart_search(s, out):
     """'kind of blue miles davis' -> album di quell'artista; 'wynton kelly paul chambers' -> dischi insieme."""
     parts = [p for p in re.split(r"\s*(?:,|&|\+|/|\bcon\b|\bwith\b|\band\b|\by\b|\be\b)\s*", s, flags=re.I) if p.strip()]
@@ -274,9 +306,12 @@ def smart_search(s, out):
             if r["albums"]:
                 out["pair"] = {"a": pa, "b": pb, "albums": r["albums"][:30], "n": len(r["albums"])}
                 return
-    # 2. artista + titolo
+    # 2. artista + titolo ('giant steps' e' gia' un titolo: non cercare un signor Giant)
+    whole = any(_words(a["t"]) == ws for a in out["albums"][:10])
     for x, y in splits:
         for who, tw in ((x, y), (y, x)):
+            if whole and len(who) < 2:
+                continue
             pa = person_named(who)
             if not pa or not tw:
                 continue
@@ -322,7 +357,7 @@ def api_album(p):
             if not t["composers"] and tu:
                 t["composers"] = J(tu["composers"], [])
     tr, extra = split_reissue(a, tr)
-    return {"id": a["id"], "t": atitle(a), "y": a["year"], "released": a["released"], "leaders": leaders_of(a["leaders"]),
+    return {"id": a["id"], "t": atitle(a), "y": a["year"], "ry": 1 if a.get("ed") else 0, "released": a["released"], "leaders": leaders_of(a["leaders"]),
             "label": a["label"], "catno": a["catno"], "country": a["country"], "styles": J(a["styles"], []),
             "versions": a["versions"], "studios": J(a["studios"], []), "recorded": J(a["recorded"], []),
             "sessions": J(a.get("sessions"), []), "notes": a["notes"], "cv": a.get("cover"), "covers": J(a.get("covers"), []),
@@ -867,8 +902,8 @@ def api_libmeta(p):
     out = {}
     for i in range(0, len(ids), 400):
         ch = ids[i:i + 400]
-        for a in q("SELECT id, styles, studios, leaders, year FROM album WHERE id IN (%s)" % ",".join("?" * len(ch)), *ch):
-            out[a["id"]] = {"s": J(a["styles"], [])[:3], "st": J(a["studios"], [])[:3], "a": [x["n"] for x in leaders_of(a["leaders"])][:2], "y": a["year"]}
+        for a in q("SELECT * FROM album WHERE id IN (%s)" % ",".join("?" * len(ch)), *ch):
+            out[a["id"]] = {"s": J(a["styles"], [])[:3], "st": J(a["studios"], [])[:3], "a": [x["n"] for x in leaders_of(a["leaders"])][:2], "y": a["year"], "t": atitle(a), "ry": 1 if a.get("ed") else 0}
     return out
 
 _TJUNK = re.compile(r"\s*[\(\[][^\)\]]*(remaster|deluxe|edition|expanded|anniversary|version|mono|stereo|bonus|reissue|live)[^\)\]]*[\)\]]|\s+-\s+.*(remaster|deluxe|edition|version|anniversary).*$", re.I)
@@ -1133,19 +1168,19 @@ def assemble():
     return True
 
 def apply_patches():
-    """Aggiornamenti leggeri del catalogo (patch_*.tsv.gz): applicati una volta sola, senza riscaricare tutto."""
+    """Correzioni del catalogo (patch_*.tsv.gz): una volta sola, a piccoli gruppi e in sottofondo, col sito acceso."""
     import glob, gzip
     files = sorted(glob.glob(os.path.join(HERE, "patch_*.tsv.gz")))
     if not files or not os.path.exists(DB):
         return
-    c = sqlite3.connect(DB)
+    c = sqlite3.connect(DB, timeout=120)
     c.execute("CREATE TABLE IF NOT EXISTS _patch(name TEXT PRIMARY KEY)")
     done = {r[0] for r in c.execute("SELECT name FROM _patch")}
     for f in files:
         nm = os.path.basename(f)
         if nm in done:
             continue
-        print("Aggiorno il catalogo (%s)..." % nm, flush=True)
+        print("Correggo il catalogo (%s)..." % nm, flush=True)
         with gzip.open(f, "rt", encoding="utf-8") as g:
             head = g.readline().rstrip("\n").split("\t")
             table, key, cols = head[0], head[1], head[2:]
@@ -1155,12 +1190,21 @@ def apply_patches():
                     c.execute("ALTER TABLE %s ADD COLUMN %s TEXT" % (table, col))
             sql = "UPDATE %s SET %s WHERE %s=?" % (table, ",".join("%s=?" % x for x in cols), key)
             rows = []
+            def flush():
+                with _wlock:
+                    c.executemany(sql, rows)
+                    c.commit()
+                rows.clear()
+                time.sleep(0.05)
             for line in g:
                 v = line.rstrip("\n").split("\t")
-                rows.append([x or None for x in v[1:]] + [int(v[0])])
-            c.executemany(sql, rows)
+                rows.append([x or None for x in v[1:]] + [int(v[0]) if table == "person" else v[0]])
+                if len(rows) >= 1000:
+                    flush()
+            flush()
         c.execute("INSERT INTO _patch VALUES(?)", (nm,))
         c.commit()
+        print("Fatto: %s" % nm, flush=True)
     c.close()
 
 _wlock = threading.Lock()
@@ -1353,7 +1397,6 @@ social.BUILD, social.APPROVE, social.EXISTS = build_disc, approve_disc, exists_d
 if __name__ == "__main__":
     if not assemble() and not os.path.exists(DB):
         sys.exit("Manca catalog.sqlite nella stessa cartella di server.py")
-    apply_patches()
     try:
         apply_extra()
     except Exception as e:
