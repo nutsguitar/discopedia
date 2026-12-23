@@ -85,8 +85,28 @@ def split_reissue(a, tr):
         if not (t.get("dur") or "").strip() and re.search(r"bonus|not on (the )?original|previously unreleased", t["title"] or "", re.I) and i >= 2:
             return tr[:i], [x for x in tr[i + 1:] if (x.get("dur") or "").strip() or not re.search(r"bonus", x["title"] or "", re.I)]
     vinyl = [f for f in F if f.get("n") in ("Vinyl", "Shellac")]
-    if not vinyl or not tr or any(re.match(r"^[A-Za-z]{1,2}\d{0,2}[a-z]?$", t.get("pos") or "") for t in tr):
+    if not vinyl or not tr:
         return tr, []
+    side = [bool(re.match(r"^[A-Za-z]{1,2}\d{0,2}[a-z]?$", t.get("pos") or "")) for t in tr]
+    if any(side):   # lati del vinile + CD/DVD del cofanetto: l'originale sono i lati
+        ex = [t for t in tr if re.match(r"^(CD|DVD|BD|Blu|VHS|SACD|Video|File|\d+[-.])", t.get("pos") or "", re.I)]
+        return ([t for t in tr if t not in ex], ex) if ex and sum(side) >= 2 else (tr, [])
+    head = lambda t: not (t.get("pos") or "").strip() and not (t.get("dur") or "").strip()
+    while tr and head(tr[0]) and re.search(r"stereo|mono|original|album|disc|cd\b", tr[0]["title"] or "", re.I):
+        tr = tr[1:]
+    # la scaletta ricomincia (versione mono, prove, concerto): da li' in poi sono aggiunte
+    key = lambda t: norm_title(re.sub(r"\s+-\s+.*(mono|stereo|version|take|remaster).*$", "", t["title"] or "", flags=re.I))
+    seen, stop = set(), len(tr)
+    for i, t in enumerate(tr):
+        if len(seen) >= 3 and head(t) and re.search(r"mono|stereo|session|live|alternat|outtake|reference|rehears|demo|\bdis[ck]\b|\bcd\b", t["title"] or "", re.I):
+            stop = i
+            break
+        k = key(t)
+        if len(seen) >= 3 and k in seen and (i + 1 == len(tr) or key(tr[i + 1]) in seen):
+            stop = i
+            break
+        seen.add(k)
+    tail, tr = [t for t in tr[stop:] if not head(t)], tr[:stop]
     try:
         qty = sum(int(f.get("q") or 1) for f in vinyl)
     except ValueError:
@@ -99,8 +119,8 @@ def split_reissue(a, tr):
             continue
         (extra if disc > qty or ALT_RE.search(t["title"] or "") else keep).append(t)
     if len(keep) < 2:
-        return tr, []
-    return keep, extra
+        return tr, tail
+    return keep, extra + tail
 
 def parent_album(a):
     """Per un singolo: l'album dello stesso leader che contiene il brano del lato A."""
