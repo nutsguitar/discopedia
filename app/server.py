@@ -856,7 +856,7 @@ def api_config(p):
     try:
         sp = json.load(open(os.path.join(HERE, "spotify.json"))).get("client_id", "")
     except Exception:
-        sp = ""
+        sp = "48a5df286ee24df684bbaedcf7e1a302"   # Client ID pubblico dell'app Spotify "Discopedia"
     return {"spotify": sp}
 
 def api_libmeta(p):
