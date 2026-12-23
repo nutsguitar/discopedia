@@ -372,6 +372,17 @@ def lib_sync(me, b):
         if not isinstance(card, dict) or not card.get("id"):
             continue
         aid = str(card["id"])[:40]
+        old = one("SELECT card FROM lib WHERE uid=? AND album=?", me, aid)
+        if old:   # gia' in libreria: aggiorna solo il formato (streaming/file/fisico), vince il piu' recente
+            try:
+                o, fu = json.loads(old["card"]), int(card.get("fu") or 0)
+            except (ValueError, TypeError):
+                continue
+            if fu > int(o.get("fu") or 0):
+                o["f"] = [x for x in ("s", "m", "p") if x in (card.get("f") or [])]
+                o["fu"] = fu
+                run("UPDATE lib SET card=? WHERE uid=? AND album=?", json.dumps(o), me, aid)
+            continue
         cur = run("INSERT OR IGNORE INTO lib VALUES(?,?,?,?)", me, aid, json.dumps(card)[:4000], now())
         if cur.rowcount and b.get("live"):
             run("INSERT INTO event(uid,kind,ref,card,ts) VALUES(?,?,?,?,?)", me, "save", aid, json.dumps(card)[:4000], now())
