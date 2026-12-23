@@ -368,6 +368,9 @@ def report(me, b):
     run("INSERT INTO report(a,target,reason,ts) VALUES(?,?,?,?)", me, u["id"], (b.get("reason") or "")[:500], now())
     return {"ok": True}
 
+def saved_ids():
+    return [r["album"] for r in q("SELECT album FROM lib GROUP BY album ORDER BY max(ts) DESC LIMIT 20000")]
+
 def lib_sync(me, b):
     """La libreria del telefono si unisce a quella dell'account (niente va perso)."""
     need(me)

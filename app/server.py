@@ -4,6 +4,8 @@ import json, os, re, sqlite3, sys, threading, urllib.error, urllib.parse, urllib
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from functools import lru_cache
 import social
+import html
+import queue
 import hashlib
 from recdates import recordings
 
@@ -217,6 +219,7 @@ def build_pools():
 
 def warmup():
     build_pools()
+    prewarm()
     try:
         before = os.path.getmtime(DB)
         apply_patches()
@@ -226,6 +229,8 @@ def warmup():
         print("Correzioni non applicate:", e, flush=True)
     build_search()
     build_match()
+    get_people()
+    prewarm_top()
 
 def api_search(p):
     s = (p.get("q") or [""])[0].strip()
@@ -449,6 +454,8 @@ def api_artist(p):
     for c in comp:
         c["norm"] = norm_title(c["title"])
     pe["name"] = clean(pe["name"])
+    ex = pextra(pid)
+    pe["links"] = J(ex.get("links"), {}) or {}
     return {"p": pe, "led": led, "side": side, "collabs": [dict(c, n=clean(c["n"])) for c in collabs(pid)],
             "prod": [album_card(a) for a in prod], "comp": comp, "nboot": nboot}
 
@@ -627,7 +634,7 @@ def apple_page_photo(apple_id, ours=None):
 
 def spotify_photo(pid, name):
     """Foto profilo Spotify, dal collegamento MusicBrainz (solo immagini artista, mai copertine)."""
-    pe = one("SELECT spotify FROM person WHERE id=?", pid) or {}
+    pe = person_full(pid) or {}
     if not pe.get("spotify"):
         return None
     try:
@@ -641,7 +648,7 @@ def spotify_photo(pid, name):
     return u if "i.scdn.co/image/ab6761610000" in u else None
 
 def apple_photo(pid, name):
-    pe = one("SELECT apple FROM person WHERE id=?", pid) or {}
+    pe = person_full(pid) or {}
     if pe.get("apple"):
         return apple_page_photo(pe["apple"])  # collegamento verificato da MusicBrainz
     try:
@@ -659,7 +666,7 @@ def apple_photo(pid, name):
 
 def deezer_photo(pid, name):
     """Foto artista da Deezer: dal collegamento MusicBrainz, oppure cercata e accettata solo se ha un nostro album con lo stesso titolo."""
-    pe = one("SELECT deezer FROM person WHERE id=?", pid) or {}
+    pe = person_full(pid) or {}
     if pe.get("deezer"):
         a = deezer("artist/%s" % pe["deezer"])
         u = a.get("picture_xl") if isinstance(a, dict) else None
@@ -673,17 +680,240 @@ def deezer_photo(pid, name):
             return c["picture_xl"]
     return None
 
+# ---------------------------------------------------------------- copertine tenute sul server
+IMG_DIR = os.path.join(HERE, "imgcache")
+_imgsem, _imglock, _imgbusy = threading.Semaphore(16), threading.Lock(), {}
+IMGQ = queue.PriorityQueue()
+
+def _img_path(aid):
+    return os.path.join(IMG_DIR, aid[-2:], aid + ".jpg")
+
+def _fetch_img(url):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        b = r.read(3000001)
+        return b if 200 < len(b) <= 3000000 and (r.headers.get("Content-Type") or "").startswith("image/") else None
+
+def cover_bytes(aid):
+    """Copertina piccola: dal disco del server; la prima volta la scarica (MusicBrainz, poi Deezer/Apple)."""
+    if not re.match(r"^[a-z]\d{1,12}$", aid or ""):
+        return None
+    f = _img_path(aid)
+    if os.path.exists(f):
+        return open(f, "rb").read()
+    no = f[:-4] + ".no"
+    if os.path.exists(no) and time.time() - os.path.getmtime(no) < 7 * 86400:
+        return None
+    with _imglock:
+        lk = _imgbusy.setdefault(aid, threading.Lock())
+    try:
+        with lk:
+            if os.path.exists(f):
+                return open(f, "rb").read()
+            a = one("SELECT id, cover FROM album WHERE id=?", aid)
+            if not a:
+                return None
+            b, net = None, False
+            with _imgsem:
+                if a["cover"]:
+                    try:
+                        b = _fetch_img(a["cover"].replace("front-500", "front-250"))
+                    except urllib.error.HTTPError as e:
+                        net = e.code == 429 or e.code >= 500
+                    except Exception:
+                        net = True
+                if not b:
+                    try:
+                        c = api_cover({"id": [aid]})
+                        u = (c or {}).get("u")
+                        if u and u != (a["cover"] or "").replace("front-500", "front-250"):
+                            b = _fetch_img(u.replace("600x600bb", "300x300bb").replace("500x500-", "250x250-"))
+                    except Exception:
+                        net = True
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            if b:
+                with open(f + ".tmp", "wb") as o:
+                    o.write(b)
+                os.replace(f + ".tmp", f)
+            elif not net:
+                open(no, "w").close()
+            return b
+    finally:
+        with _imglock:
+            _imgbusy.pop(aid, None)
+
+def img_want(ids, prio=1):
+    for i in ids:
+        if not os.path.exists(_img_path(i)):
+            IMGQ.put((prio, i))
+
+def img_worker():
+    while True:
+        _, aid = IMGQ.get()
+        try:
+            cover_bytes(aid)
+        except Exception:
+            pass
+        time.sleep(0.4)
+
+def prewarm():
+    """In sottofondo: copertine della Home, delle librerie degli utenti, poi dei dischi piu' diffusi."""
+    for _ in range(3):
+        threading.Thread(target=img_worker, daemon=True).start()
+    try:
+        img_want([a if isinstance(a, str) else a["id"] for a in POOLS.get("picks", [])], 0)
+        img_want(social.saved_ids(), 1)
+    except Exception as e:
+        print("Copertine in anticipo:", e, flush=True)
+
+def prewarm_top():
+    try:
+        import heapq
+        top = heapq.nlargest(12000, ((r["versions"] or 0, r["id"]) for r in iter_rows("SELECT id, versions FROM album WHERE cover IS NOT NULL AND versions>=25")))
+        img_want([i for _, i in top], 5)
+    except Exception as e:
+        print("Copertine in anticipo:", e, flush=True)
+
+def iter_rows(sql):
+    c = sqlite3.connect("file:%s?mode=ro" % DB, uri=True)
+    c.row_factory = sqlite3.Row
+    try:
+        yield from c.execute(sql)
+    finally:
+        c.close()
+
+# ---------------------------------------------------------------- siti ufficiali, social e profili (people.sqlite)
+PEOPLE_DB = os.path.join(HERE, "people_v1.sqlite")
+PEOPLE_URL = "https://raw.githubusercontent.com/nutsguitar/discopedia/main/data/people_v1.sqlite.gz."
+def get_people():
+    """Scarica da GitHub, una volta sola, i collegamenti degli artisti."""
+    if os.path.exists(PEOPLE_DB):
+        return
+    import gzip, shutil
+    try:
+        print("Scarico siti e social degli artisti...", flush=True)
+        tmp = PEOPLE_DB + ".gz"
+        with open(tmp, "wb") as o:
+            for k in range(20):
+                try:
+                    with urllib.request.urlopen(PEOPLE_URL + "%02d" % k, timeout=120) as r:
+                        shutil.copyfileobj(r, o, 1 << 20)
+                except urllib.error.HTTPError as e:
+                    if e.code == 404 and k:
+                        break
+                    raise
+        with gzip.open(tmp) as f, open(PEOPLE_DB + ".tmp", "wb") as o:
+            shutil.copyfileobj(f, o, 1 << 20)
+        os.remove(tmp)
+        os.replace(PEOPLE_DB + ".tmp", PEOPLE_DB)
+        print("Siti e social pronti.", flush=True)
+    except Exception as e:
+        print("Siti e social non scaricati (riprovo al prossimo avvio):", e, flush=True)
+
+def pextra(pid):
+    if not os.path.exists(PEOPLE_DB):
+        return {}
+    if not hasattr(local, "pp"):
+        local.pp = sqlite3.connect("file:%s?mode=ro" % PEOPLE_DB, uri=True, check_same_thread=False)
+        local.pp.row_factory = sqlite3.Row
+    r = local.pp.execute("SELECT * FROM p WHERE id=?", (pid,)).fetchone()
+    return dict(r) if r else {}
+
+def person_full(pid):
+    """Persona del catalogo, completata con profilo e collegamenti."""
+    pe = one("SELECT * FROM person WHERE id=?", pid)
+    if pe:
+        for k, v in pextra(pid).items():
+            if k != "id" and v and not pe.get(k):
+                pe[k] = v
+    return pe
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        safe_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+def safe_url(u):
+    """Solo pagine web pubbliche: mai indirizzi interni del server."""
+    import ipaddress, socket
+    x = urllib.parse.urlsplit(u)
+    if x.scheme not in ("http", "https") or not x.hostname or x.port not in (None, 80, 443):
+        raise ValueError("url")
+    for i in socket.getaddrinfo(x.hostname, None):
+        if not ipaddress.ip_address(i[4][0].split("%")[0]).is_global:
+            raise ValueError("ip")
+
+def api_site(p):
+    """Breve estratto e pagina della biografia dal sito ufficiale; solo se il sito parla davvero dell'artista."""
+    pid = int((p.get("id") or ["0"])[0] or 0)
+    pe = person_full(pid)
+    site = (J((pe or {}).get("links"), {}) or {}).get("site")
+    if not site:
+        return None
+    key = "site1|%d" % pid
+    hit = cache_get(key)
+    if hit is not None and time.time() - hit.get("ts", 0) < 30 * 86400:
+        return hit
+    res = {"ts": int(time.time()), "site": site}
+    try:
+        safe_url(site)
+        op = urllib.request.build_opener(_SafeRedirect())
+        r = op.open(urllib.request.Request(site, headers={"User-Agent": "Mozilla/5.0 (compatible; %s)" % UA, "Accept": "text/html"}), timeout=8)
+        if "html" not in (r.headers.get("Content-Type") or "html"):
+            raise ValueError("tipo")
+        raw = r.read(500000)
+        m = re.search(rb"charset=[\"']?([\w-]+)", raw[:3000])
+        try:
+            h = raw.decode((r.headers.get_content_charset() or (m.group(1).decode() if m else "utf-8")), "replace")
+        except LookupError:
+            h = raw.decode("utf-8", "replace")
+        meta = {}
+        for t in re.findall(r"<meta\b[^>]*>", h[:200000], re.I):
+            n = re.search(r"(?:name|property)\s*=\s*[\"']([^\"']+)", t, re.I)
+            c = re.search(r"content\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", t, re.I)
+            if n and c:
+                meta.setdefault(n.group(1).lower(), html.unescape(c.group(1) or c.group(2) or "").strip())
+        tm = re.search(r"<title[^>]*>(.*?)</title>", h, re.I | re.S)
+        title = html.unescape(re.sub(r"\s+", " ", tm.group(1))).strip() if tm else ""
+        body = re.sub(r"<(script|style)\b.*?</\1>|<[^>]+>", " ", h, flags=re.I | re.S)
+        d = re.sub(r"\s+", " ", meta.get("description") or meta.get("og:description") or "").strip()
+        squash = lambda x: "".join(_words(x))
+        nm = _words(clean(pe["name"]))
+        about = squash(title + " " + d + " " + meta.get("og:title", "") + " " + body[:60000])
+        res["ok"] = bool(nm) and (squash(clean(pe["name"])) in about or (len(nm) > 1 and len(nm[-1]) > 3 and nm[-1] in about and nm[0] in about))
+        if res["ok"]:
+            if len(d) > 60 and not re.search(r"wix|squarespace|just another wordpress|coming soon|lorem", d, re.I):
+                res["d"] = d if len(d) <= 220 else d[:220].rsplit(" ", 1)[0] + "…"
+            base = r.geturl()
+            for m in re.finditer(r"<a\b[^>]*href\s*=\s*[\"']([^\"'#]+)[\"'][^>]*>(.*?)</a>", h, re.I | re.S):
+                tx = " ".join(_words(re.sub(r"<[^>]+>", " ", m.group(2))))
+                if re.fullmatch(r"(full |short |official )?(bio|biography|biografia|biographie|about|about me|about us|chi sono|la storia|artist bio)", tx):
+                    u = urllib.parse.urljoin(base, html.unescape(m.group(1)))
+                    if urllib.parse.urlsplit(u).scheme in ("http", "https"):
+                        res["bio"] = u
+                        break
+    except Exception as e:
+        res["err"] = type(e).__name__
+        if isinstance(e, (urllib.error.HTTPError,)) and e.code in (401, 403, 405, 406, 429, 503):
+            res["ok"] = True   # il sito c'e', ma non si lascia leggere da un programma
+    cache_put(key, res)
+    return res
+
 def api_wiki(p):
     """Foto e biografia: Wikidata (collegato da MusicBrainz) e Wikipedia nella lingua scelta; ripiego sulla scheda Discogs."""
     lang = (p.get("lang") or ["it"])[0]
     pid = int((p.get("id") or ["0"])[0] or 0)
-    pe = one("SELECT * FROM person WHERE id=?", pid) if pid else None
+    pe = person_full(pid) if pid else None
     if not pe:
         return None
-    key = "v5|%d|%s" % (pid, lang)
+    key, old = "v6|%d|%s" % (pid, lang), "v5|%d|%s" % (pid, lang)
     if key in WCACHE:
         return WCACHE[key]
     hit = cache_get(key)
+    if hit is None:
+        o = cache_get(old)
+        if o and o.get("img") and (o.get("x") or not (pe.get("profile") or pe.get("wikiurl"))):
+            hit = o
     if hit is not None:
         WCACHE[key] = hit or None
         return hit or None
@@ -783,7 +1013,19 @@ def api_constellation(p):
 
 def api_suggest(p):
     """Se ti piace questo: album con gli stessi musicisti degli album salvati; artisti vicini a quelli visitati."""
-    saved = [x for x in (p.get("albums") or [""])[0].split(",") if x][:40]
+    saved = [x for x in (p.get("albums") or [""])[0].split(",") if x][:12]
+    ck = ",".join(sorted(saved))
+    if ck in _SUG and time.time() - _SUG[ck][0] < 6 * 3600:
+        return _SUG[ck][1]
+    out = _suggest(saved)
+    if len(_SUG) > 500:
+        _SUG.clear()
+    _SUG[ck] = (time.time(), out)
+    img_want([a["id"] for a in out["albums"]], 0)
+    return out
+
+_SUG = {}
+def _suggest(saved):
     seen = []  # solo dai dischi salvati, non da quello che si cerca o si apre
     if saved:
         for r in q("SELECT c.person, count(*) k FROM credit c JOIN person p ON p.id=c.person WHERE c.album IN (%s) AND c.kind='leader' AND c.person NOT IN (SELECT gid FROM group_lead) GROUP BY c.person ORDER BY k DESC LIMIT 15" % ",".join("?" * len(saved)), *saved):
@@ -797,6 +1039,17 @@ def api_suggest(p):
         pm = {}
         for m in mus:
             pm.setdefault(m["person"], (clean(m["name"]), m["album"]))
+        if len(pm) > 40:
+            size = {r["id"]: r["n_albums"] or 0 for r in q("SELECT id, n_albums FROM person WHERE id IN (%s)" % ",".join("?" * len(pm)), *pm)}
+            freq = {}
+            for m in mus:
+                freq[m["person"]] = freq.get(m["person"], 0) + 1
+            keep, tot = [], 0
+            for i in sorted(pm, key=lambda i: (i not in saved_leads, -freq.get(i, 0), size.get(i, 0))):
+                if len(keep) < 40 and (tot + size.get(i, 0) <= 6000 or len(keep) < 4):
+                    keep.append(i)
+                    tot += size.get(i, 0)
+            pm = {i: pm[i] for i in keep}
         if pm:
             ph2 = ",".join("?" * len(pm))
             cand = q("""SELECT c.album, group_concat(DISTINCT c.person) ps, count(DISTINCT c.person) k FROM credit c
@@ -1080,7 +1333,7 @@ def api_match(p):
     rows = [r.split("\t") for r in (p.get("items") or [""])[0].split("\n") if "\t" in r][:80]
     return {"res": [match_one(r[0], r[1]) for r in rows]}
 
-ROUTES = {"search": api_search, "album": api_album, "artist": api_artist, "pair": api_pair, "label": api_label, "home": api_home, "wiki": api_wiki, "constellation": api_constellation, "suggest": api_suggest, "tunes": api_tunes, "tune": api_tune, "who": api_who, "stars": api_stars, "links": api_links, "cover": api_cover, "libmeta": api_libmeta, "match": api_match, "config": api_config}
+ROUTES = {"search": api_search, "album": api_album, "artist": api_artist, "pair": api_pair, "label": api_label, "home": api_home, "wiki": api_wiki, "constellation": api_constellation, "suggest": api_suggest, "tunes": api_tunes, "tune": api_tune, "who": api_who, "stars": api_stars, "links": api_links, "cover": api_cover, "libmeta": api_libmeta, "match": api_match, "config": api_config, "site": api_site}
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -1159,6 +1412,9 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 return self.send(500, json.dumps({"error": str(e)}).encode(), "application/json")
             return self.send(200 if data is not None else 404, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+        if u.path.startswith("/img/"):
+            b = cover_bytes(u.path[5:])
+            return self.send(200 if b else 404, b or b"", "image/png" if b and b[:4] == b"\x89PNG" else "image/jpeg", [("Cache-Control", "public, max-age=2592000" if b else "public, max-age=3600"), ("X-Content-Type-Options", "nosniff")])
         path = "index.html" if u.path in ("/", "") else u.path.lstrip("/")
         full = os.path.join(HERE, os.path.basename(path))
         if not os.path.isfile(full):
