@@ -942,7 +942,7 @@ class H(BaseHTTPRequestHandler):
                 f = social.POST.get(name)
                 if not f:
                     data = None
-                elif name == "sendcode":
+                elif name in ("sendcode", "fb"):
                     body["_ip"] = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()
                     data = f(me, body)
                 elif name == "logout":
@@ -1061,57 +1061,183 @@ def apply_patches():
         c.commit()
     c.close()
 
+_wlock = threading.Lock()
+def add_albums(people, albums):
+    """Inserisce (o sostituisce) dischi aggiunti a mano, tenendo aggiornato l'indice di ricerca."""
+    with _wlock:
+        c = sqlite3.connect(DB, timeout=60)
+        try:
+            c.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+            rev = lambda a: str(a.get("rev", 1))
+            todo = [a for a in albums if (c.execute("SELECT v FROM meta WHERE k=?", ("extra:" + a["id"],)).fetchone() or [None])[0] != rev(a)]
+            if not todo:
+                return []
+            fresh = os.path.exists(SEARCH_DB) and os.path.getmtime(SEARCH_DB) >= os.path.getmtime(DB)
+            dumps = lambda v: json.dumps(v, ensure_ascii=False)
+            newp, newa, tunes = [], [], []
+            for p in people:
+                if not c.execute("SELECT 1 FROM person WHERE id=?", (p["id"],)).fetchone():
+                    c.execute("INSERT INTO person(id,name,instrument,n_albums) VALUES(?,?,?,0)", (p["id"], p["name"], p["instrument"]))
+                    newp.append(p["id"])
+            for a in todo:
+                aid = a["id"]
+                again = c.execute("SELECT 1 FROM album WHERE id=?", (aid,)).fetchone()
+                if again:   # versione corretta dello stesso disco
+                    for (i,) in c.execute("SELECT DISTINCT person FROM credit WHERE album=? AND kind IN ('leader','musician')", (aid,)).fetchall():
+                        c.execute("UPDATE person SET n_albums=max(coalesce(n_albums,0)-1,0) WHERE id=?", (i,))
+                    for (nm,) in c.execute("SELECT norm FROM track WHERE album=?", (aid,)).fetchall():
+                        c.execute("UPDATE tune SET n=max(n-1,0) WHERE norm=?", (nm,))
+                    for (cs,) in c.execute("SELECT composers FROM track WHERE album=?", (aid,)).fetchall():
+                        for w in json.loads(cs or "[]"):
+                            c.execute("DELETE FROM work WHERE name=? AND album=?", (w, aid))
+                    for t in ("credit", "track"):
+                        c.execute("DELETE FROM %s WHERE album=?" % t, (aid,))
+                    c.execute("DELETE FROM album WHERE id=?", (aid,))
+                else:
+                    newa.append(a)
+                L = [{"id": i, "n": c.execute("SELECT name FROM person WHERE id=?", (i,)).fetchone()[0]} for i in a["leaders"]]
+                row = dict(id=aid, title=a["title"], year=a["year"], released=a["released"], leaders=dumps(L), label=a["label"], catno=a["catno"], label_id=a["label_id"],
+                           styles=dumps(a["styles"]), formats=dumps(a["formats"]), versions=1, studios=dumps(a["studios"]), recorded="[]", notes=a["notes"], covers="[]", sessions="[]", comp=0)
+                c.execute("INSERT INTO album(%s) VALUES(%s)" % (",".join(row), ",".join("?" * len(row))), list(row.values()))
+                for i in a["leaders"]:
+                    c.execute("INSERT INTO credit VALUES(?,?,'leader','','','',0)", (aid, i))
+                for i, role, cat, trk in a["musicians"]:
+                    c.execute("INSERT INTO credit VALUES(?,?,'musician',?,?,?,0)", (aid, i, role, cat, trk))
+                for i, kind, role in a.get("staff", []):
+                    c.execute("INSERT INTO credit VALUES(?,?,?,?,'','',0)", (aid, i, kind, role))
+                for i in {m[0] for m in a["musicians"]} | set(a["leaders"]):
+                    c.execute("UPDATE person SET n_albums=coalesce(n_albums,0)+1 WHERE id=?", (i,))
+                for n, (t, d, comps) in enumerate(a["tracks"], 1):
+                    nm = norm_title(t)
+                    c.execute("INSERT INTO track VALUES(?,?,?,?,?,?,NULL,?)", (aid, n, str(n), t, d, dumps(comps), nm))
+                    for w in comps:
+                        c.execute("INSERT INTO work VALUES(?,?,?)", (w, t, aid))
+                    if c.execute("SELECT 1 FROM tune WHERE norm=?", (nm,)).fetchone():
+                        c.execute("UPDATE tune SET n=n+1 WHERE norm=?", (nm,))
+                    elif nm:
+                        c.execute("INSERT INTO tune VALUES(?,?,?,1,?)", (nm, t, dumps(comps), a["year"]))
+                        tunes.append((t, nm, 1))
+                c.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("extra:" + aid, rev(a)))
+            c.commit()
+            pp = [c.execute("SELECT name,id,n_albums FROM person WHERE id=?", (i,)).fetchone() for i in newp]
+        finally:
+            c.close()
+        if fresh:   # indice di ricerca aggiornato al volo, senza rifarlo da capo
+            s = sqlite3.connect(SEARCH_DB, timeout=60)
+            s.executemany("INSERT INTO fa(title,aid,rk) VALUES(?,?,?)", [(a["title"], a["id"], 1) for a in newa])
+            s.executemany("INSERT INTO fp(name,pid,rk) VALUES(?,?,?)", pp)
+            s.executemany("INSERT INTO ft(title,norm,rk) VALUES(?,?,?)", tunes)
+            s.commit()
+            s.close()
+            os.utime(SEARCH_DB)
+        _person_named.cache_clear()
+        return [a["title"] for a in todo]
+
 def apply_extra():
-    """Dischi aggiunti a mano (extra.json): non ancora su Discogs. Ogni disco entra una volta sola."""
+    """All'avvio: dischi di extra.json e proposte degli utenti gia' approvate."""
     path = os.path.join(HERE, "extra.json")
-    if not os.path.exists(path) or not os.path.exists(DB):
-        return
-    X = json.load(open(path, encoding="utf-8"))
-    c = sqlite3.connect(DB, timeout=60)
-    new = [a for a in X["albums"] if not c.execute("SELECT 1 FROM album WHERE id=?", (a["id"],)).fetchone()]
-    if not new:
-        c.close()
-        return
-    fresh = os.path.exists(SEARCH_DB) and os.path.getmtime(SEARCH_DB) >= os.path.getmtime(DB)
-    dumps = lambda v: json.dumps(v, ensure_ascii=False)
-    newp, tunes, touched = [], [], set()
-    for p in X["people"]:
-        if not c.execute("SELECT 1 FROM person WHERE id=?", (p["id"],)).fetchone():
-            c.execute("INSERT INTO person(id,name,instrument,n_albums) VALUES(?,?,?,0)", (p["id"], p["name"], p["instrument"]))
-            newp.append(p["id"])
-    for a in new:
-        L = [{"id": i, "n": c.execute("SELECT name FROM person WHERE id=?", (i,)).fetchone()[0]} for i in a["leaders"]]
-        row = dict(id=a["id"], title=a["title"], year=a["year"], released=a["released"], leaders=dumps(L), label=a["label"], catno=a["catno"], label_id=a["label_id"],
-                   styles=dumps(a["styles"]), formats=dumps(a["formats"]), versions=1, studios=dumps(a["studios"]), recorded="[]", notes=a["notes"], covers="[]", sessions="[]", comp=0)
-        c.execute("INSERT INTO album(%s) VALUES(%s)" % (",".join(row), ",".join("?" * len(row))), list(row.values()))
-        for i in a["leaders"]:
-            c.execute("INSERT INTO credit VALUES(?,?,'leader','','','',0)", (a["id"], i))
-        for i, role, cat, trk in a["musicians"]:
-            c.execute("INSERT INTO credit VALUES(?,?,'musician',?,?,?,0)", (a["id"], i, role, cat, trk))
-        for i in {m[0] for m in a["musicians"]} | set(a["leaders"]):
-            c.execute("UPDATE person SET n_albums=coalesce(n_albums,0)+1 WHERE id=?", (i,))
-        for n, (t, d, comps) in enumerate(a["tracks"], 1):
-            nm = norm_title(t)
-            c.execute("INSERT INTO track VALUES(?,?,?,?,?,?,NULL,?)", (a["id"], n, str(n), t, d, dumps(comps), nm))
-            for w in comps:
-                c.execute("INSERT INTO work VALUES(?,?,?)", (w, t, a["id"]))
-            if c.execute("SELECT 1 FROM tune WHERE norm=?", (nm,)).fetchone():
-                c.execute("UPDATE tune SET n=n+1 WHERE norm=?", (nm,))
-            else:
-                c.execute("INSERT INTO tune VALUES(?,?,?,1,?)", (nm, t, dumps(comps), a["year"]))
-                tunes.append((t, nm, 1))
-    c.commit()
-    people = [c.execute("SELECT name,id,n_albums FROM person WHERE id=?", (i,)).fetchone() for i in newp]
-    c.close()
-    if fresh:   # aggiorna l'indice di ricerca al volo, senza rifarlo da capo
-        s = sqlite3.connect(SEARCH_DB, timeout=60)
-        s.executemany("INSERT INTO fa(title,aid,rk) VALUES(?,?,?)", [(a["title"], a["id"], 1) for a in new])
-        s.executemany("INSERT INTO fp(name,pid,rk) VALUES(?,?,?)", people)
-        s.executemany("INSERT INTO ft(title,norm,rk) VALUES(?,?,?)", tunes)
-        s.commit()
-        s.close()
-        os.utime(SEARCH_DB)
-    print("Aggiunti a mano: %s" % ", ".join(a["title"] for a in new), flush=True)
+    done = []
+    if os.path.exists(path) and os.path.exists(DB):
+        X = json.load(open(path, encoding="utf-8"))
+        done += add_albums(X["people"], X["albums"])
+    for r in social.fb_approved():
+        done += add_albums(r["people"], r["albums"])
+    if done:
+        print("Dischi aggiunti: %s" % ", ".join(done), flush=True)
+
+# ---------------------------------------------------------------- "Manca un disco?": dal modulo al catalogo
+INSTR = [("ts", "Tenor Saxophone", "tenor sax|sax tenore|saxo tenor|sassofono tenore|tenor$"), ("as", "Alto Saxophone", "alto sax|sax alto|sax contralto|saxo alto|sassofono contralto"),
+         ("ss", "Soprano Saxophone", "soprano sax|sax soprano|saxo soprano|sassofono soprano"), ("bs", "Baritone Saxophone", "baritone sax|sax baritono|saxo bar"), ("sx", "Saxophone", "sax|sassofono"),
+         ("b", "Double Bass", "double bass|contrabbasso|contrabajo|upright"), ("b", "Electric Bass", "electric bass|basso elettrico|bajo el"), ("b", "Bass", r"bass$|basso|bajo"),
+         ("gt", "Guitar", "guit|chitarr"), ("og", "Organ", "organ|hammond|b3"), ("kb", "Keyboards", "keyb|tastier|teclad|synth|rhodes|piano elettrico|electric piano"), ("pn", "Piano", "pian"),
+         ("pc", "Percussion", "perc|conga|bongo"), ("dr", "Drums", "drum|batteri|bater"), ("tp", "Trumpet", "trumpet|tromba|trompeta|flugel|flicorno|fliscorno"), ("tb", "Trombone", "tromb"),
+         ("vo", "Vocals", "voc|voice|voz|canto|cant|sing"), ("fl", "Flute", "flut|flaut"), ("cl", "Clarinet", "clar"), ("vb", "Vibraphone", "vib"), ("vn", "Violin", "viol"), ("hm", "Harmonica", "harmonica|armonica"),
+         ("ac", "Accordion", "accord|fisarm|acorde"), ("hp", "Harp", "harp|arpa")]
+FAMILY = [{"ts", "as", "ss", "bs", "sx"}, {"pn", "kb", "og"}, {"dr", "pc"}]
+
+def instr(txt):
+    x = (txt or "").strip().lower()
+    for cat, role, rx in INSTR:
+        if x and re.search(rx, x):
+            return cat, role
+    return "", (txt or "").strip()[:40].title()
+
+def resolve_person(name, cat):
+    """La persona giusta tra gli omonimi: stesso nome e stesso strumento (o famiglia). None = persona nuova."""
+    ids = fts("fp", "pid", name, 80)
+    rows = [one("SELECT id,name,instrument,n_albums FROM person WHERE id=?", i) for i in ids] if ids is not None else q("SELECT id,name,instrument,n_albums FROM person WHERE name=?", name)
+    k = _words(name)
+    rows = [r for r in rows if r and _words(clean(r["name"])) == k]
+    rows.sort(key=lambda r: -(r["n_albums"] or 0))
+    if not cat:
+        return rows[0] if rows else None
+    fam = next((f for f in FAMILY if cat in f), {cat})
+    for ok in (lambda r: r["instrument"] == cat, lambda r: r["instrument"] in fam, lambda r: not r["instrument"]):
+        for r in rows:
+            if ok(r):
+                return r
+    return None
+
+def build_disc(d, fid):
+    """Dal modulo compilato a mano a un disco del catalogo; dice anche chi e' stato riconosciuto."""
+    lines = lambda k: [x.strip() for x in str(d.get(k) or "").splitlines() if x.strip()]
+    people, who, seen = [], [], {}
+    base = (one("SELECT max(id) m FROM person") or {}).get("m") or 0
+    base = max(base, 900000000)
+    def person(name, cat):
+        key = " ".join(_words(name)) or name.lower()
+        if key in seen:
+            return seen[key]
+        r = resolve_person(name, cat)
+        if r:
+            pid = r["id"]
+        else:
+            pid = base + len(people) + 1
+            people.append({"id": pid, "name": name, "instrument": cat})
+        who.append({"n": name, "new": not r, "id": pid, "inst": (r or {}).get("instrument") or cat, "k": (r or {}).get("n_albums") or 0})
+        seen[key] = pid
+        return pid
+    mus = []
+    for x in lines("mus")[:60]:
+        nm, _, ins_ = re.sub(r"\s+[-–—]\s+|\s*:\s*", "\t", x, count=1).partition("\t")
+        cat, role = instr(ins_)
+        if nm.strip():
+            mus.append([person(nm.strip()[:80], cat), role, cat, ""])
+    art = str(d.get("artist") or "").strip()
+    whole = " ".join(_words(art)) in seen or resolve_person(art, "")
+    names = [art] if whole else [x.strip() for x in re.split(r"\s*[,&]\s*", art) if x.strip()]
+    leaders = []
+    for nm in names[:6]:
+        i = person(nm[:80], "")
+        if i not in leaders:
+            leaders.append(i)
+    tracks = []
+    for x in lines("tracks")[:80]:
+        x = re.sub(r"^\d{1,2}[.)]\s*", "", x)
+        m = re.search(r"\s*[-–(]?\s*(\d{1,2}:\d{2})\)?$", x)
+        dur = m.group(1) if m else ""
+        x = x[:m.start()] if m else x
+        t, _, co = re.sub(r"\s+[-–—]\s+", "\t", x, count=1).partition("\t")
+        if t.strip():
+            tracks.append([t.strip()[:200], dur, [z.strip()[:80] for z in re.split(r"\s*[,/&]\s*", co) if z.strip()][:4]])
+    y = re.search(r"\d{4}", str(d.get("year") or ""))
+    lab = str(d.get("label") or "").strip()[:80]
+    lr = one("SELECT label, label_id FROM album WHERE label=? LIMIT 1", lab) if lab else None
+    a = {"id": "u%d" % fid, "rev": 1, "title": str(d.get("title") or "").strip()[:200], "year": int(y.group(0)) if y else None, "released": y.group(0) if y else "", "leaders": leaders,
+         "label": (lr or {}).get("label") or lab or None, "label_id": (lr or {}).get("label_id"), "catno": "", "styles": [x.strip() for x in str(d.get("genre") or "").split(",") if x.strip()][:3], "formats": [],
+         "studios": [], "notes": "", "musicians": mus, "staff": [], "tracks": tracks}
+    return {"people": people, "albums": [a], "who": who}
+
+def approve_disc(d, fid):
+    r = build_disc(d, fid)
+    add_albums(r["people"], r["albums"])
+    return r
+
+def exists_disc(d):
+    a = match_one(d.get("artist"), d.get("title"))
+    return a if a and _words(a["t"]) == _words(str(d.get("title") or "")) else None
+
+social.BUILD, social.APPROVE, social.EXISTS = build_disc, approve_disc, exists_disc
 
 if __name__ == "__main__":
     if not assemble() and not os.path.exists(DB):

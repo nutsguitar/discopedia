@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS follow(a INTEGER, b INTEGER, status TEXT, ts INTEGER,
 CREATE TABLE IF NOT EXISTS lib(uid INTEGER, album TEXT, card TEXT, ts INTEGER, PRIMARY KEY(uid,album));
 CREATE TABLE IF NOT EXISTS pl(uid INTEGER PRIMARY KEY, data TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS msg(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, text TEXT, ts INTEGER, read INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS fb(id INTEGER PRIMARY KEY, uid INTEGER, kind TEXT, data TEXT, status TEXT DEFAULT 'new', res TEXT, ip TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS block(a INTEGER, b INTEGER, PRIMARY KEY(a,b));
 CREATE TABLE IF NOT EXISTS report(id INTEGER PRIMARY KEY, a INTEGER, target INTEGER, reason TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS event(id INTEGER PRIMARY KEY, uid INTEGER, kind TEXT, ref TEXT, card TEXT, ts INTEGER);
@@ -272,6 +273,8 @@ def api_me(me, p):
         return {"user": None}
     d = pub(u, me, True)
     d["email"] = u["email"] or ""
+    if is_admin(me):
+        d["admin"], d["fbn"] = True, fb_new()
     return {"user": d, "counts": counts(me), "badges": badges(me)}
 
 def profile(me, b):
@@ -311,7 +314,7 @@ def delete_account(me, b):
         raise Err("badconfirm", 403)
     for sql in ("DELETE FROM follow WHERE a=? OR b=?", "DELETE FROM msg WHERE a=? OR b=?", "DELETE FROM block WHERE a=? OR b=?"):
         run(sql, me, me)
-    for sql in ("DELETE FROM lib WHERE uid=?", "DELETE FROM event WHERE uid=?", "DELETE FROM sess WHERE uid=?", "DELETE FROM user WHERE id=?"):
+    for sql in ("DELETE FROM lib WHERE uid=?", "DELETE FROM event WHERE uid=?", "DELETE FROM sess WHERE uid=?", "UPDATE fb SET uid=NULL WHERE uid=?", "DELETE FROM user WHERE id=?"):
         run(sql, me)
     return {"ok": True, "_logout": True}
 
@@ -401,6 +404,73 @@ def send(me, b):
     if text:
         run("INSERT INTO msg(a,b,text,ts) VALUES(?,?,?,?)", me, u["id"], text, now())
     return thread(me, {"u": [u["username"]]})
+
+# ---------------------------------------------------------------- "Manca un disco?" e segnalazioni
+BUILD = APPROVE = EXISTS = None   # impostate da server.py
+ADMIN = {"f848c4fffa31c303bd0288e5e29034c0b74ba5e0daca969ade35fe0f6f0d7220"}   # impronta dell'email di chi gestisce il sito
+
+def is_admin(me):
+    u = one("SELECT email FROM user WHERE id=?", me) if me else None
+    return bool(u and u["email"] and hashlib.sha256(("discopedia-admin:" + u["email"].strip().lower()).encode()).hexdigest() in ADMIN)
+
+def fb_new():
+    return one("SELECT count(*) n FROM fb WHERE status='new'")["n"]
+
+def fb_clean(b):
+    d = {k: str(b.get(k) or "")[:n] for k, n in (("title", 200), ("artist", 200), ("year", 20), ("label", 80), ("genre", 80), ("mus", 4000), ("tracks", 8000), ("link", 400), ("text", 3000), ("page", 200), ("ptitle", 200))}
+    return {k: v.strip() for k, v in d.items() if v.strip()}
+
+def fb(me, b):
+    """Chiunque puo' scrivere, anche senza account; al massimo 15 invii l'ora per indirizzo."""
+    ip = hashlib.sha256((b.get("_ip") or "").encode()).hexdigest()[:16]
+    if one("SELECT count(*) n FROM fb WHERE ip=? AND ts>?", ip, now() - 3600)["n"] >= 15:
+        raise Err("slow", 429)
+    kind = "disc" if b.get("kind") == "disc" else "bug"
+    d = fb_clean(b)
+    if kind == "disc":
+        if not d.get("title") or not d.get("artist"):
+            raise Err("fbneed")
+        dup = None if b.get("force") else EXISTS(d)
+        if dup:
+            return {"dup": dup}
+    elif not d.get("text"):
+        raise Err("fbempty")
+    run("INSERT INTO fb(uid,kind,data,ip,ts) VALUES(?,?,?,?,?)", me, kind, json.dumps(d), ip, now())
+    return {"ok": True}
+
+def need_admin(me):
+    if not is_admin(me):
+        raise Err("forbidden", 403)
+
+def fblist(me, p):
+    need_admin(me)
+    out = []
+    for r in q("SELECT * FROM fb WHERE status='new' ORDER BY ts LIMIT 100"):
+        u = one("SELECT * FROM user WHERE id=?", r["uid"]) if r["uid"] else None
+        x = {"id": r["id"], "kind": r["kind"], "d": json.loads(r["data"]), "ts": r["ts"], "by": pub(u) if u else None}
+        if r["kind"] == "disc":
+            x["who"] = BUILD(x["d"], r["id"])["who"]
+        out.append(x)
+    return {"list": out}
+
+def fbdo(me, b):
+    need_admin(me)
+    r = one("SELECT * FROM fb WHERE id=? AND status='new'", int(b.get("id") or 0))
+    if not r:
+        raise Err("notfound", 404)
+    do = b.get("do")
+    if do == "edit":
+        run("UPDATE fb SET data=? WHERE id=?", json.dumps(fb_clean(b)), r["id"])
+    elif do == "ok" and r["kind"] == "disc":
+        res = APPROVE(json.loads(r["data"]), r["id"])
+        run("UPDATE fb SET status='ok', res=? WHERE id=?", json.dumps({"people": res["people"], "albums": res["albums"]}), r["id"])
+        return {"ok": True, "album": res["albums"][0]["id"]}
+    else:
+        run("UPDATE fb SET status=? WHERE id=?", "done" if r["kind"] == "bug" else "no", r["id"])
+    return {"ok": True}
+
+def fb_approved():
+    return [json.loads(r["res"]) for r in q("SELECT res FROM fb WHERE status='ok' AND res IS NOT NULL ORDER BY id")]
 
 # ---------------------------------------------------------------- letture
 def arg(p, k, d=""):
@@ -604,7 +674,7 @@ def photo(uid):
     return r and r["photo"]
 
 GET = {"checkname": checkname, "me": api_me, "user": user, "people": people, "find": find, "suggest": suggest, "feed": feed,
-       "common": common, "convos": convos, "thread": thread}
+       "fblist": fblist, "common": common, "convos": convos, "thread": thread}
 POST = {"sendcode": sendcode, "verify": verify, "signup": signup, "logout": logout, "profile": profile, "delete": delete_account,
         "follow": follow, "unfollow": unfollow, "accept": accept, "decline": decline, "block": block,
-        "unblock": unblock, "report": report, "lib": lib_sync, "send": send, "pls": pls_sync}
+        "unblock": unblock, "report": report, "lib": lib_sync, "send": send, "pls": pls_sync, "fb": fb, "fbdo": fbdo}
