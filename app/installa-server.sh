@@ -41,12 +41,18 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now discopedia >/dev/null 2>&1
 sudo systemctl restart discopedia
 sudo systemctl restart caddy
-sleep 4
-# catalogo completo (tutta la musica): si scarica da GitHub e si installa in sottofondo
+# catalogo completo (tutta la musica): solo se manca ancora
 if [ -f /opt/discopedia/apply_catalog.py ] && ! pgrep -f apply_catalog.py >/dev/null; then
-  cd /opt/discopedia && nohup sh -c 'python3 -u apply_catalog.py && sudo systemctl restart discopedia' > /opt/discopedia/catalogo.log 2>&1 &
-  echo ">>> Il catalogo completo si sta installando in sottofondo (circa un'ora). Il sito resta acceso."
+  if ! python3 -c "import sqlite3,sys; sys.exit(0 if sqlite3.connect('file:/opt/discopedia/catalog.sqlite?mode=ro',uri=True).execute(\"SELECT 1 FROM meta WHERE k='allmusic_v1'\").fetchone() else 1)" 2>/dev/null; then
+    cd /opt/discopedia && nohup sh -c 'python3 -u apply_catalog.py && sudo systemctl restart discopedia' > /opt/discopedia/catalogo.log 2>&1 &
+    echo ">>> Il catalogo completo si sta installando in sottofondo (circa un'ora). Il sito resta acceso."
+  fi
 fi
+echo ">>> Aspetto che il sito riparta (fino a un paio di minuti)..."
+for n in $(seq 60); do
+  curl -s -o /dev/null -m 5 -w "%{http_code}" http://127.0.0.1:8000/ | grep -q 200 && break
+  sleep 2
+done
 IP=discopedia.duckdns.org
 if curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/ | grep -q 200; then
   echo ""

@@ -5,6 +5,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from functools import lru_cache
 import social
 import hashlib
+from recdates import recordings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "catalog.sqlite")
@@ -84,7 +85,7 @@ def split_reissue(a, tr):
         if not (t.get("dur") or "").strip() and re.search(r"bonus|not on (the )?original|previously unreleased", t["title"] or "", re.I) and i >= 2:
             return tr[:i], [x for x in tr[i + 1:] if (x.get("dur") or "").strip() or not re.search(r"bonus", x["title"] or "", re.I)]
     vinyl = [f for f in F if f.get("n") in ("Vinyl", "Shellac")]
-    if not vinyl or not tr or any(re.match(r"^[A-Za-z]", t.get("pos") or "") for t in tr):
+    if not vinyl or not tr or any(re.match(r"^[A-Za-z]{1,2}\d{0,2}[a-z]?$", t.get("pos") or "") for t in tr):
         return tr, []
     try:
         qty = sum(int(f.get("q") or 1) for f in vinyl)
@@ -93,7 +94,7 @@ def split_reissue(a, tr):
     keep, extra = [], []
     for t in tr:
         m = re.match(r"^(\d+)[-.]", t.get("pos") or "")
-        disc = int(m.group(1)) if m else 1
+        disc = int(m.group(1)) if m else 99 if re.match(r"^(DVD|BD|Blu|VHS|CD-?ROM|Video|File)", t.get("pos") or "", re.I) else 1
         if not (t.get("dur") or "").strip() and re.search(r"bonus", t["title"] or "", re.I):
             continue
         (extra if disc > qty or ALT_RE.search(t["title"] or "") else keep).append(t)
@@ -329,6 +330,22 @@ def smart_search(s, out):
                 out["by"] = pa
                 return
 
+def rec_info(a):
+    """Registrazione e uscita, separate: sessioni datate (MusicBrainz) oppure date lette nelle note del disco (Discogs)."""
+    cut = lambda d: re.sub(r"(-00)+$", "", d or "")
+    y = a["year"]
+    ss = [x for x in J(a.get("sessions"), []) if re.match(r"\d{4}", x.get("d") or "")]
+    recs = []
+    if ss:
+        span = [(x["d"], x.get("e") or x["d"]) for x in ss if not y or int(x["d"][:4]) <= y] or [(x["d"], x.get("e") or x["d"]) for x in ss]
+    else:
+        recs = recordings(a.get("notes"), y)
+        span = [(r["d"], r["e"]) for r in recs]
+    rel = a.get("released") or ""
+    return {"rec": {"d": cut(min(x[0] for x in span)), "e": cut(max(x[1] for x in span))} if span else None,
+            "recs": [{"d": cut(r["d"]), "e": cut(r["e"]), "x": r["x"]} for r in recs],
+            "rel": cut(rel) if y and rel.startswith(str(y)) else (str(y) if y else "")}
+
 def api_album(p):
     aid = p["id"][0]
     a = one("SELECT * FROM album WHERE id=?", aid)
@@ -360,7 +377,7 @@ def api_album(p):
     return {"id": a["id"], "t": atitle(a), "y": a["year"], "ry": 1 if a.get("ed") else 0, "released": a["released"], "leaders": leaders_of(a["leaders"]),
             "label": a["label"], "catno": a["catno"], "country": a["country"], "styles": J(a["styles"], []),
             "versions": a["versions"], "studios": J(a["studios"], []), "recorded": J(a["recorded"], []),
-            "sessions": J(a.get("sessions"), []), "notes": a["notes"], "cv": a.get("cover"), "covers": J(a.get("covers"), []),
+            "sessions": J(a.get("sessions"), []), **rec_info(a), "notes": a["notes"], "cv": a.get("cover"), "covers": J(a.get("covers"), []),
             "mbid": a.get("mbid"), "discogs": ("https://www.discogs.com/master/" + a["id"][1:]) if a["id"][0] == "m" else ("https://www.discogs.com/release/" + a["id"][1:]),
             "musicians": sorted(mus.values(), key=lambda m: (not m["lead"])), "staff": staff, "tracks": tr, "extra": extra,
             "single": is_single(a), "parent": parent_album(a) if is_single(a) else None}
