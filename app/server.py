@@ -1061,10 +1061,66 @@ def apply_patches():
         c.commit()
     c.close()
 
+def apply_extra():
+    """Dischi aggiunti a mano (extra.json): non ancora su Discogs. Ogni disco entra una volta sola."""
+    path = os.path.join(HERE, "extra.json")
+    if not os.path.exists(path) or not os.path.exists(DB):
+        return
+    X = json.load(open(path, encoding="utf-8"))
+    c = sqlite3.connect(DB, timeout=60)
+    new = [a for a in X["albums"] if not c.execute("SELECT 1 FROM album WHERE id=?", (a["id"],)).fetchone()]
+    if not new:
+        c.close()
+        return
+    fresh = os.path.exists(SEARCH_DB) and os.path.getmtime(SEARCH_DB) >= os.path.getmtime(DB)
+    dumps = lambda v: json.dumps(v, ensure_ascii=False)
+    newp, tunes, touched = [], [], set()
+    for p in X["people"]:
+        if not c.execute("SELECT 1 FROM person WHERE id=?", (p["id"],)).fetchone():
+            c.execute("INSERT INTO person(id,name,instrument,n_albums) VALUES(?,?,?,0)", (p["id"], p["name"], p["instrument"]))
+            newp.append(p["id"])
+    for a in new:
+        L = [{"id": i, "n": c.execute("SELECT name FROM person WHERE id=?", (i,)).fetchone()[0]} for i in a["leaders"]]
+        row = dict(id=a["id"], title=a["title"], year=a["year"], released=a["released"], leaders=dumps(L), label=a["label"], catno=a["catno"], label_id=a["label_id"],
+                   styles=dumps(a["styles"]), formats=dumps(a["formats"]), versions=1, studios=dumps(a["studios"]), recorded="[]", notes=a["notes"], covers="[]", sessions="[]", comp=0)
+        c.execute("INSERT INTO album(%s) VALUES(%s)" % (",".join(row), ",".join("?" * len(row))), list(row.values()))
+        for i in a["leaders"]:
+            c.execute("INSERT INTO credit VALUES(?,?,'leader','','','',0)", (a["id"], i))
+        for i, role, cat, trk in a["musicians"]:
+            c.execute("INSERT INTO credit VALUES(?,?,'musician',?,?,?,0)", (a["id"], i, role, cat, trk))
+        for i in {m[0] for m in a["musicians"]} | set(a["leaders"]):
+            c.execute("UPDATE person SET n_albums=coalesce(n_albums,0)+1 WHERE id=?", (i,))
+        for n, (t, d, comps) in enumerate(a["tracks"], 1):
+            nm = norm_title(t)
+            c.execute("INSERT INTO track VALUES(?,?,?,?,?,?,NULL,?)", (a["id"], n, str(n), t, d, dumps(comps), nm))
+            for w in comps:
+                c.execute("INSERT INTO work VALUES(?,?,?)", (w, t, a["id"]))
+            if c.execute("SELECT 1 FROM tune WHERE norm=?", (nm,)).fetchone():
+                c.execute("UPDATE tune SET n=n+1 WHERE norm=?", (nm,))
+            else:
+                c.execute("INSERT INTO tune VALUES(?,?,?,1,?)", (nm, t, dumps(comps), a["year"]))
+                tunes.append((t, nm, 1))
+    c.commit()
+    people = [c.execute("SELECT name,id,n_albums FROM person WHERE id=?", (i,)).fetchone() for i in newp]
+    c.close()
+    if fresh:   # aggiorna l'indice di ricerca al volo, senza rifarlo da capo
+        s = sqlite3.connect(SEARCH_DB, timeout=60)
+        s.executemany("INSERT INTO fa(title,aid,rk) VALUES(?,?,?)", [(a["title"], a["id"], 1) for a in new])
+        s.executemany("INSERT INTO fp(name,pid,rk) VALUES(?,?,?)", people)
+        s.executemany("INSERT INTO ft(title,norm,rk) VALUES(?,?,?)", tunes)
+        s.commit()
+        s.close()
+        os.utime(SEARCH_DB)
+    print("Aggiunti a mano: %s" % ", ".join(a["title"] for a in new), flush=True)
+
 if __name__ == "__main__":
     if not assemble() and not os.path.exists(DB):
         sys.exit("Manca catalog.sqlite nella stessa cartella di server.py")
     apply_patches()
+    try:
+        apply_extra()
+    except Exception as e:
+        print("Dischi aggiunti a mano non caricati:", e, flush=True)
     threading.Thread(target=warmup, daemon=True).start()
     print("Discopedia: apri http://localhost:%d  (Ctrl+C per fermare)" % PORT)
     threading.Timer(1.0, lambda: webbrowser.open("http://localhost:%d" % PORT)).start()

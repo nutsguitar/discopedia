@@ -1,0 +1,11 @@
+{"people": [{"id": 900000001, "name": "Pietro Mirabassi", "instrument": "ts"}],
+ "albums": [
+  {"id": "x1", "title": "Common Ground", "year": 2023, "released": "2023-05-26", "leaders": [7352215], "label": "ZenneZ Records", "label_id": 526978, "catno": "2023013",
+   "styles": ["Hard Bop"], "formats": [{"n": "CD", "q": "1", "d": ["Album"]}], "studios": [], "notes": "",
+   "musicians": [[7352215, "Guitar", "gt", ""], [900000001, "Tenor Saxophone", "ts", ""], [1908414, "Organ", "og", ""], [271121, "Drums", "dr", ""]],
+   "tracks": [["Pied Fries", "6:27", ["Enrico Le Noci"]], ["Arjun's Blues", "7:18", ["Enrico Le Noci"]], ["In The House", "6:34", ["Enrico Le Noci"]], ["Common Ground", "7:10", ["Enrico Le Noci"]], ["Night Fears", "5:43", ["Enrico Le Noci"]], ["Keys", "8:30", ["Enrico Le Noci"]], ["Small Changes", "7:57", ["Enrico Le Noci"]]]},
+  {"id": "x2", "title": "Span Of Intention", "year": 2026, "released": "2026-12-11", "leaders": [7352215, 5362735], "label": "A.MA Records", "label_id": 1038313, "catno": "",
+   "styles": ["Contemporary Jazz"], "formats": [{"n": "File", "q": "1", "d": ["Album"]}], "studios": ["Acoustic Recording, Brooklyn"], "notes": "",
+   "musicians": [[7352215, "Guitar", "gt", ""], [5362735, "Drums", "dr", ""], [9118282, "Tenor Saxophone", "ts", ""], [4536435, "Double Bass", "b", ""], [8305111, "Piano", "pn", ""], [900000001, "Tenor Saxophone", "ts", "6"]],
+   "tracks": [["Symptoms Of Fault", "4:36", ["Daniele Germani"]], ["Eglitious", "4:28", ["Enrico Le Noci"]], ["Cosa Bossa", "6:51", ["Andrea Niccolai"]], ["Now!", "5:21", ["Enrico Le Noci"]], ["Hear Me Please", "4:11", ["Enrico Le Noci"]], ["Fideo", "5:30", ["Andrea Niccolai"]], ["Blasting Wind", "5:48", ["Daniele Germani"]], ["The Zone Of Avoidance", "", ["Daniele Germani"]]]}
+ ]}
