@@ -4,6 +4,7 @@ import json, os, re, sqlite3, sys, threading, urllib.error, urllib.parse, urllib
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from functools import lru_cache
 import social
+import hashlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "catalog.sqlite")
@@ -196,6 +197,7 @@ def build_pools():
 def warmup():
     build_pools()
     build_search()
+    build_match()
 
 def api_search(p):
     s = (p.get("q") or [""])[0].strip()
@@ -879,7 +881,107 @@ def person_by_name(name):
         r = one("SELECT id, name FROM person WHERE name=? COLLATE NOCASE ORDER BY n_albums DESC LIMIT 1", "The " + name.strip())
     return {"id": r["id"], "n": clean(r["name"])} if r else None
 
+MATCH_DB = os.path.join(HERE, "match.sqlite")
+_GRP = re.compile(r"\s+(trio|quartet|quintet|sextet|septet|octet|orchestra|big band|band|group|ensemble)$", re.I)
+def mkey(artist, title):
+    """Impronta 'artista + titolo' (numero a 63 bit): un disco si trova con una sola lettura."""
+    f = lambda x: re.sub(r"^the(?=.)", "", "".join(re.findall(r"\w+", unicodedata.normalize("NFKD", (x or "").lower()).replace("&", "and"))).replace("_", ""))
+    f2 = lambda x: "".join(ch for ch in f(x) if not unicodedata.combining(ch))
+    x, y = f2(artist), f2(title)
+    return int.from_bytes(hashlib.blake2b((x + "|" + y).encode(), digest_size=8).digest(), "big") >> 1 if x and y else None
+
+def match_rows(a):
+    """Righe dell'indice per un disco: (impronta, punteggio, id), una per ogni leader."""
+    fm = a["formats"] or ""
+    v = min(a["versions"] or 0, 99999)
+    sc = v + (0 if '"Unofficial Release"' in fm else 200000) + (0 if is_single(a) else 100000)
+    names = {clean(l["n"]) for l in leaders_of(a["leaders"])} | {clean(l.get("n")) for l in J(a["leaders"], [])}
+    for nm in names:
+        for n in {nm, _GRP.sub("", nm)}:
+            for t in {atitle(a), _TJUNK.sub("", atitle(a))}:
+                k = mkey(n, t)
+                if k is not None:
+                    yield k, sc, a["id"]
+
+def build_match():
+    """Indice per importare librerie intere in pochi secondi. Si costruisce una volta, in sottofondo."""
+    try:
+        if os.path.exists(MATCH_DB) and os.path.getmtime(MATCH_DB) >= os.path.getmtime(DB):
+            return
+        tmp = MATCH_DB + ".tmp"
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        print("Preparo l'indice per le importazioni (qualche minuto, solo la prima volta)...", flush=True)
+        src = sqlite3.connect("file:%s?mode=ro" % DB, uri=True)
+        src.row_factory = sqlite3.Row
+        m = sqlite3.connect(tmp)
+        m.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; CREATE TABLE raw(k INTEGER, sc INTEGER, aid TEXT);")
+        buf = []
+        for r in src.execute("SELECT id, title, leaders, versions, formats FROM album"):
+            buf.extend(match_rows(dict(r)))
+            if len(buf) > 20000:
+                m.executemany("INSERT INTO raw VALUES(?,?,?)", buf)
+                buf.clear()
+                time.sleep(0.02)   # lascia respirare il sito
+        m.executemany("INSERT INTO raw VALUES(?,?,?)", buf)
+        m.executescript("CREATE TABLE mt(k INTEGER PRIMARY KEY, sc INTEGER, aid TEXT); INSERT INTO mt SELECT k, max(sc), aid FROM raw GROUP BY k; DROP TABLE raw;")
+        m.commit()
+        m.execute("VACUUM")
+        m.close()
+        src.close()
+        os.replace(tmp, MATCH_DB)
+        print("Indice per le importazioni pronto.", flush=True)
+    except Exception as e:
+        print("Indice per le importazioni non creato:", e, flush=True)
+
+def match_fast(artist, title):
+    """(disco o None, indice disponibile?)"""
+    if not os.path.exists(MATCH_DB):
+        return None, False
+    if not hasattr(local, "m"):
+        local.m = sqlite3.connect("file:%s?mode=ro" % MATCH_DB, uri=True, check_same_thread=False)
+    art, best = (artist or "").strip(), None
+    for n in dict.fromkeys((art, _GRP.sub("", art), art.split(",")[0], art.split(" & ")[0], re.split(r" (?:and|&) (?:his|her|the) ", art, flags=re.I)[0])):
+        for t in dict.fromkeys(((title or "").strip(), _TJUNK.sub("", title or "").strip())):
+            k = mkey(n, t)
+            r = local.m.execute("SELECT sc, aid FROM mt WHERE k=?", (k,)).fetchone() if k is not None else None
+            if r and (not best or r[0] > best[0]):
+                best = r
+        if best:
+            break
+    a = one("SELECT * FROM album WHERE id=?", best[1]) if best else None
+    return (album_card(a) if a else None), True
+
+def match_near(artist, title):
+    """Titoli scritti in modo un po' diverso: parte dal titolo e controlla l'artista tra pochi candidati."""
+    t = _TJUNK.sub("", title or "").strip()
+    tw, art = _words(t), mkey((artist or "").split(",")[0].split(" & ")[0], "x")
+    if not tw or art is None:
+        return None
+    ids = fts("fa", "aid", " ".join(tw[:8]), 60)
+    best = None
+    for i in ids or []:
+        a = one("SELECT * FROM album WHERE id=?", i)
+        aw = _words(atitle(a)) if a else []
+        if not a or len(aw) > len(tw) + 3:
+            continue
+        names = [clean(l["n"]) for l in leaders_of(a["leaders"])]
+        if not any(art in (mkey(n, "x"), mkey(_GRP.sub("", n), "x")) for n in names):
+            continue
+        sc = (aw == tw, '"Unofficial Release"' not in (a["formats"] or ""), not is_single(a), a["versions"] or 0)
+        if not best or sc > best[0]:
+            best = (sc, a)
+    return album_card(best[1]) if best else None
+
 def match_one(artist, title):
+    hit, ready = match_fast(artist, title)
+    if hit:
+        return hit
+    if ready:
+        return match_near(artist, title)
+    return match_near(artist, title) or match_slow(artist, title)
+
+def match_slow(artist, title):
     title = _TJUNK.sub("", title or "").strip()
     pa = person_by_name((artist or "").split(",")[0].split(" & ")[0])
     tw = _words(title)
@@ -903,7 +1005,7 @@ def match_one(artist, title):
 
 def api_match(p):
     """Abbina dischi importati (Spotify, Apple Music, file) al catalogo. items = 'artista\talbum' per riga."""
-    rows = [r.split("\t") for r in (p.get("items") or [""])[0].split("\n") if "\t" in r][:40]
+    rows = [r.split("\t") for r in (p.get("items") or [""])[0].split("\n") if "\t" in r][:80]
     return {"res": [match_one(r[0], r[1]) for r in rows]}
 
 ROUTES = {"search": api_search, "album": api_album, "artist": api_artist, "pair": api_pair, "label": api_label, "home": api_home, "wiki": api_wiki, "constellation": api_constellation, "suggest": api_suggest, "tunes": api_tunes, "tune": api_tune, "who": api_who, "stars": api_stars, "links": api_links, "cover": api_cover, "libmeta": api_libmeta, "match": api_match, "config": api_config}
@@ -1072,6 +1174,7 @@ def add_albums(people, albums):
             todo = [a for a in albums if (c.execute("SELECT v FROM meta WHERE k=?", ("extra:" + a["id"],)).fetchone() or [None])[0] != rev(a)]
             if not todo:
                 return []
+            mfresh = os.path.exists(MATCH_DB) and os.path.getmtime(MATCH_DB) >= os.path.getmtime(DB)
             fresh = os.path.exists(SEARCH_DB) and os.path.getmtime(SEARCH_DB) >= os.path.getmtime(DB)
             dumps = lambda v: json.dumps(v, ensure_ascii=False)
             newp, newa, tunes = [], [], []
@@ -1130,6 +1233,14 @@ def add_albums(people, albums):
             s.commit()
             s.close()
             os.utime(SEARCH_DB)
+        if mfresh:
+            m = sqlite3.connect(MATCH_DB, timeout=60)
+            for a in todo:
+                r = one("SELECT id, title, leaders, versions, formats FROM album WHERE id=?", a["id"])
+                m.executemany("INSERT INTO mt VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET sc=excluded.sc, aid=excluded.aid WHERE excluded.sc>mt.sc", list(match_rows(r)))
+            m.commit()
+            m.close()
+            os.utime(MATCH_DB)
         _person_named.cache_clear()
         return [a["title"] for a in todo]
 
