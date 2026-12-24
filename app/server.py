@@ -136,20 +136,29 @@ def split_reissue(a, tr):
         return tr, tail
     return keep, extra + tail
 
-def parent_album(a):
-    """Per un singolo: l'album dello stesso leader che contiene il brano del lato A."""
+def parent_rows(a):
+    """Per un singolo: gli album dello stesso leader da cui viene, dal piu' vicino nel tempo.
+    Devono contenere entrambi i lati; se dell'altro lato non c'e' traccia, l'album deve essere uscito subito dopo."""
     L = leaders_of(a.get("leaders"))
-    t = one("SELECT norm FROM track WHERE album=? AND norm IS NOT NULL ORDER BY n LIMIT 1", a["id"])
-    if not L or not t:
-        return None
-    best = None
+    sides = list(dict.fromkeys(t["norm"] for t in q("SELECT norm FROM track WHERE album=? AND norm IS NOT NULL AND norm<>'' ORDER BY n", a["id"])))[:4]
+    if not L or not sides:
+        return []
+    out = []
     for x in q("""SELECT al.* FROM track tr JOIN album al ON al.id=tr.album JOIN credit c ON c.album=al.id AND c.person=? AND c.kind='leader'
-                  WHERE tr.norm=? AND al.id<>? GROUP BY al.id""", L[0]["id"], t["norm"], a["id"]):
+                  WHERE tr.norm=? AND al.id<>? GROUP BY al.id""", L[0]["id"], sides[0], a["id"]):
         if is_single(x) or x.get("comp"):
             continue
-        if not best or (x["versions"] or 0) > (best["versions"] or 0):
-            best = x
-    return album_card(best) if best else None
+        gap = x["year"] - a["year"] if x["year"] and a["year"] else None
+        if gap is not None and gap < -1:   # l'album e' piu' vecchio del singolo
+            continue
+        both = len(sides) > 1 and one("SELECT 1 FROM track WHERE album=? AND norm=?", x["id"], sides[1])
+        if both or (gap is not None and gap <= 3):
+            out.append((not both, gap if gap is not None else 99, -(x["versions"] or 0), x["id"], x))
+    return [r[-1] for r in sorted(out, key=lambda r: r[:4])]
+
+def parent_album(a):
+    r = parent_rows(a)
+    return album_card(r[0]) if r else None
 
 TITLE_ALIAS = {"m4300": "Led Zeppelin IV"}   # su Discogs si chiama "Untitled"
 def atitle(a):
@@ -716,48 +725,216 @@ def deezer(path):
         return d
     return {}
 
-def find_cover(title, lead):
-    """Copertina in alta qualità: prima Deezer, poi Apple Music. Solo se titolo e artista corrispondono."""
-    tries = ['search/album?limit=25&q=' + urllib.parse.quote('artist:"%s" album:"%s"' % (lead, title)),
-             'search/album?limit=25&q=' + urllib.parse.quote("%s %s" % (lead, title))]
-    for t in tries:
-        for r in (deezer(t).get("data") or []):
-            if title_ok(title, r.get("title")) and name_ok(lead, (r.get("artist") or {}).get("name")) and r.get("cover_xl") and "/cover//" not in r["cover_xl"]:
-                return {"u": r["cover_big"], "xl": r["cover_xl"], "src": "deezer"}
-    it = http_json("https://itunes.apple.com/search?entity=album&limit=25&term=" + urllib.parse.quote(lead + " " + title))
-    for r in it.get("results", []):
-        if title_ok(title, r.get("collectionName")) and name_ok(lead, r.get("artistName")) and r.get("artworkUrl100"):
-            u = r["artworkUrl100"]
-            return {"u": u.replace("100x100bb", "600x600bb"), "xl": u.replace("100x100bb", "1200x1200bb"), "src": "apple"}
-    return None
+COVER_RETRY = 7 * 86400      # una copertina introvabile si ricerca dopo una settimana
+_source_off = {}             # fonte -> fino a quando lasciarla stare (troppe richieste)
+_ALTERED = re.compile(r"\b(remix(es|ed)?|instrumentals?|karaoke|tribute|8d)\b", re.I)
+_CLASSICAL = {"Classical", "Romantic", "Baroque", "Opera", "Modern", "Contemporary", "Renaissance", "Medieval", "Impressionist", "Neo-Classical", "Post-Modern"}
+
+class SourceBusy(Exception):
+    """La fonte non ha risposto: non vuol dire che la copertina non esista."""
+
+def source_json(src, url):
+    if _source_off.get(src, 0) > time.time():
+        raise SourceBusy(src)
+    try:
+        d = deezer(url) if src == "deezer" else http_json(url)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return {}
+        _source_off[src] = time.time() + (600 if e.code in (403, 429) else 20)
+        raise SourceBusy(src)
+    except Exception:
+        raise SourceBusy(src)
+    if src == "deezer" and (not d or "error" in d):
+        if (d or {}).get("error", {}).get("code") == 800:   # "no data"
+            return {}
+        raise SourceBusy(src)
+    return d
+
+def cover_title_ok(names, ours, theirs):
+    """Stesso titolo, non solo simile: "Pres" non e' "Pres and Teddy", un disco dal vivo non e' quello in studio."""
+    if bool(matching._LIVE.search(ours)) != bool(matching._LIVE.search(theirs)) or (_ALTERED.search(theirs) and not _ALTERED.search(ours)):
+        return False
+    nm = matching.artist_names(names)
+    who = frozenset(w for n in nm for w in n)
+    return matching.score(matching.reduce(matching.forms(ours), nm), matching.reduce(matching.forms(theirs), nm), who) >= 3
+
+def cover_artist_ok(names, theirs):
+    if names == ["Various Artists"]:
+        return matching.is_various(theirs)
+    k = set(matching.artist_keys(theirs))
+    return any(k & set(matching.artist_keys(n)) for n in names)
+
+def cover_tracks(a, b):
+    """Quanto coincidono le scalette (0-1), anche se una scrive "Nutcracker Suite: March" e l'altra "March". None = non si puo' dire."""
+    a, b = {x for x in a if x}, {x for x in b if x}
+    same = matching.same_tracks(a, b)
+    if same is None or same >= .5:
+        return same
+    hit = lambda x, ys: any(x == y or (min(len(x), len(y)) > 4 and (x in y or y in x)) for y in ys)
+    return min(sum(hit(x, b) for x in a) / len(a), sum(hit(y, a) for y in b) / len(b))
+
+def lead_forms(name):
+    """"Lester Young And His Orchestra" si cerca anche come "Lester Young"."""
+    return list(dict.fromkeys(x.strip() for x in (name, matching._GRPN.sub("", matching._HIS.sub("", name))) if len(x.strip()) > 2))
+
+def performers_ok(al, theirs):
+    """Musica classica: conta chi suona, non solo il compositore."""
+    return not al["classical"] or bool(al["who"]) and sum(any(cover_artist_ok([p], x) for x in theirs) for p in al["who"]) >= (min(2, len(al["who"])) if al["all"] else 1)
+
+def find_cover(al, title):
+    """Copertina da Deezer o Apple Music. Devono corrispondere artista, titolo e scaletta. -> (copertina o None, ha risposto tutto)"""
+    names, sure = al["names"], True
+    lead = names[0]
+    def check(cands, tracks_of, by=None):
+        n = 0
+        for t, artist, res, ref in cands:
+            if not (cover_artist_ok(names, artist) and cover_title_ok(names, title, t)):
+                continue
+            n += 1
+            if n > 3:
+                break
+            theirs, people = tracks_of(ref)
+            if not performers_ok(al, people + [artist, t]):
+                continue
+            same = cover_tracks(al["tracks"], {matching.track_key(x) for x in theirs})
+            if (same >= .5) if same is not None else not al["ambiguous"]:
+                return res
+    def dz(ref):
+        d = source_json("deezer", "album/%s" % ref)
+        return [x["title"] for x in (d.get("tracks") or {}).get("data", [])], [x["name"] for x in d.get("contributors") or []]
+    def ap(ref):
+        r = source_json("apple", "https://itunes.apple.com/lookup?entity=song&id=%s" % ref).get("results", [])
+        return [x["trackName"] for x in r if x.get("trackName")], [x.get("artistName") or "" for x in r]
+    try:
+        tries = [title] if lead == "Various Artists" else ['artist:"%s" album:"%s"' % (lead, title)] + ["%s %s" % (x, title) for x in lead_forms(lead)]
+        for t in tries:
+            r = check([(x.get("title") or "", (x.get("artist") or {}).get("name") or "", {"u": x["cover_big"], "xl": x["cover_xl"], "src": "deezer"}, x["id"])
+                       for x in source_json("deezer", "search/album?limit=25&q=" + urllib.parse.quote(t)).get("data") or [] if x.get("cover_xl") and "/cover//" not in x["cover_xl"]], dz)
+            if r:
+                return r, True
+    except SourceBusy:
+        sure = False
+    try:
+        d = source_json("apple", "https://itunes.apple.com/search?entity=album&limit=25&term=" + urllib.parse.quote(lead_forms(lead)[-1] + " " + title))
+        r = check([(x.get("collectionName") or "", x.get("artistName") or "", {"u": x["artworkUrl100"].replace("100x100bb", "600x600bb"), "xl": x["artworkUrl100"].replace("100x100bb", "1200x1200bb"), "src": "apple"}, x["collectionId"])
+                   for x in d.get("results", []) if x.get("artworkUrl100") and x.get("collectionId")], ap)
+        if r:
+            return r, True
+    except SourceBusy:
+        sure = False
+    return None, sure
+
+_mblock, _mblast = threading.Lock(), [0.0]
+def mb_cover(al, title):
+    """Copertina dall'archivio di MusicBrainz, anche per i dischi non collegati nel catalogo. Al massimo una richiesta al secondo."""
+    esc = lambda x: re.sub(r'[^\w\s\'.-]', " ", x).strip()
+    query = urllib.parse.quote('artist:"%s" AND releasegroup:"%s"' % (esc(lead_forms(al["names"][0])[-1]), esc(title)))
+    for k in range(3):   # MusicBrainz e' spesso occupato: tre tentativi
+        with _mblock:
+            time.sleep(max(0, _mblast[0] + 1.1 - time.time()))
+            _mblast[0] = time.time()
+        try:
+            d = http_json("https://musicbrainz.org/ws/2/release-group?fmt=json&limit=15&query=" + query)
+            break
+        except Exception:
+            time.sleep(1.5 * (k + 1))
+    else:
+        return None, False
+    n = 0
+    for g in d.get("release-groups", []):
+        who = [x.get("name") or "" for x in g.get("artist-credit") or []]
+        y = (g.get("first-release-date") or "")[:4]
+        if not any(cover_artist_ok(al["names"], w) for w in who) or not cover_title_ok(al["names"], title, g.get("title") or ""):
+            continue
+        if not performers_ok(al, who):
+            continue
+        if not (al["year"] and y.isdigit() and abs(int(y) - al["year"]) <= 2):   # senza scaletta da confrontare, decide l'anno
+            continue
+        n += 1
+        if n > 3:
+            break
+        base = "https://coverartarchive.org/release-group/%s/front-" % g["id"]
+        try:
+            if _fetch_img(base + "250"):
+                return {"u": base + "250", "xl": base + "500", "src": "mb"}, True
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                return None, False
+        except Exception:
+            return None, False
+    return None, True
+
+def small_url(c):
+    return ((c or {}).get("u") or "").replace("600x600bb", "300x300bb").replace("500x500-", "250x250-")
+
+def cover_state(aid, deep=False, child=False):
+    """-> (copertina o None, risposta certa). deep: prova anche MusicBrainz, piu' lento.
+    Se una fonte non risponde la risposta non e' certa e si riprova dopo un'ora, invece di darla per introvabile."""
+    key = "cover4|" + aid
+    hit = cache_get(key)
+    if hit and hit.get("u"):
+        return hit, True
+    if hit and (hit.get("deep") or not deep) and time.time() - hit["no"] < (COVER_RETRY if hit["sure"] else 3600):
+        return None, hit["sure"]
+    a = one("SELECT * FROM album WHERE id=?", aid)
+    if not a:
+        return None, True
+    L = leaders_of(a["leaders"])
+    names = list(dict.fromkeys(n for n in [x["n"] for x in L] + [clean(x["n"]) for x in J(a["leaders"], [])] if n))
+    va = not names or matching.is_various(names[0])
+    if va:   # raccolte di artisti vari: solo con la scaletta che corrisponde
+        names, L = ["Various Artists"], []
+    title = atitle(a)
+    first = re.split(r"\s+/\s+", title)[0].strip()
+    single, res, sure = is_single(a), None, True
+    # stesso titolo e stesso leader nel nostro catalogo
+    twins = [x for x in q("SELECT a.id, a.cover, a.title, a.year FROM credit c JOIN album a ON a.id=c.album WHERE c.person=? AND c.kind='leader' AND a.id<>? ORDER BY a.versions DESC LIMIT 2000", L[0]["id"] if L else -1, aid)
+             if nkey(x["title"]) and nkey(x["title"]) in (nkey(title), nkey(first))]
+    al = {"names": names, "year": a["year"], "ambiguous": va or bool(twins), "classical": bool(_CLASSICAL & set(J(a["styles"], [])[:1])),
+          "tracks": {matching.track_key(t["title"]) for t in q("SELECT title FROM track WHERE album=?", aid)}}
+    al["all"] = len(L) > 1   # leader dopo il compositore, altrimenti i musicisti accreditati
+    al["who"] = [x["n"] for x in L[1:]] or [clean(r["name"]) for r in (q("SELECT DISTINCT p.name FROM credit c JOIN person p ON p.id=c.person WHERE c.album=? AND c.kind IN ('musician','conductor') LIMIT 20", aid) if al["classical"] else [])]
+    def ours(x, c):
+        return {"u": c["u"], "xl": c["xl"], "src": "album", "from": {"id": x["id"], "t": atitle(x)}}
+    if single and not child:   # un singolo prende la copertina dell'album da cui viene
+        for x in parent_rows(a)[:3]:
+            if x.get("cover"):
+                res = ours(x, {"u": x["cover"].replace("front-500", "front-250"), "xl": x["cover"]})
+            else:
+                c, ok = cover_state(x["id"], deep, True)
+                sure = sure and ok
+                res = ours(x, c) if c else None
+            if res:
+                break
+    if not res:
+        for x in twins:
+            if x["cover"] and x["year"] and a["year"] and abs(x["year"] - a["year"]) <= 2:
+                res = ours(x, {"u": x["cover"].replace("front-500", "front-250"), "xl": x["cover"]})
+                break
+    for t in dict.fromkeys([title, first]):
+        if not res:
+            res, ok = find_cover(al, t)
+            sure = sure and ok
+    if not res and deep:
+        for t in dict.fromkeys([title, first]):
+            if not res:
+                res, ok = mb_cover(al, t)
+                sure = sure and ok
+    cache_put(key, res or {"no": time.time(), "sure": sure, "deep": deep})
+    return res, bool(res) or sure
 
 def api_cover(p):
     aid = p["id"][0]
-    key = "cover3|" + aid
-    hit = cache_get(key)
-    if hit is not None:
-        return hit or None
-    a = one("SELECT title, leaders FROM album WHERE id=?", aid)
-    if not a:
+    if not re.match(r"^[a-z]\d{1,12}$", aid):
         return None
-    lead = (leaders_of(a["leaders"]) or [{"n": ""}])[0]["n"]
-    # singolo "Lato A / Lato B": prima la copertina dell'album dello stesso artista con quel titolo
-    first = re.split(r"\s+/\s+", a["title"])[0].strip()
-    L = leaders_of(a["leaders"])
-    if first and L:
-        for x in q("SELECT a.cover, a.title FROM credit c JOIN album a ON a.id=c.album WHERE c.person=? AND c.kind='leader' AND a.cover IS NOT NULL AND a.id<>? ORDER BY a.versions DESC LIMIT 400", L[0]["id"], aid):
-            if nkey(x["title"]) == nkey(first) or (first != a["title"] and nkey(first) and nkey(x["title"]).startswith(nkey(first))):
-                res = {"u": x["cover"].replace("front-500", "front-250"), "xl": x["cover"]}
-                cache_put(key, res)
-                return res
-    try:
-        res = find_cover(a["title"], lead) if lead and lead != "Various" else None
-        if not res and first != a["title"] and lead and lead != "Various":
-            res = find_cover(first, lead)
-    except Exception:
-        return None  # rete non disponibile: non salvare, si riprova la prossima volta
-    cache_put(key, res or {})
-    return res
+    c = cover_state(aid, bool(p.get("deep")))[0]
+    if c:   # trovata adesso: anche negli elenchi non risulta piu' introvabile
+        try:
+            os.remove(_img_path(aid)[:-4] + ".no")
+        except OSError:
+            pass
+    return c
 
 def http_text(url, timeout=10):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", "Accept-Language": "en"})
@@ -870,9 +1047,11 @@ def cover_bytes(aid):
         return None
     f = _img_path(aid)
     if os.path.exists(f):
+        if os.path.getmtime(f) < rules_since():   # trovata con i vecchi controlli: si mostra subito e si ricontrolla con calma
+            deep_want(aid)
         return open(f, "rb").read()
     no = f[:-4] + ".no"
-    if os.path.exists(no) and time.time() - os.path.getmtime(no) < 7 * 86400:
+    if os.path.exists(no) and os.path.getmtime(no) > max(rules_since(), time.time() - COVER_RETRY):
         return None
     with _imglock:
         lk = _imgbusy.setdefault(aid, threading.Lock())
@@ -894,10 +1073,11 @@ def cover_bytes(aid):
                         net = True
                 if not b:
                     try:
-                        c = api_cover({"id": [aid]})
-                        u = (c or {}).get("u")
+                        c, sure = cover_state(aid)
+                        net = net or not sure
+                        u = small_url(c)
                         if u and u != (a["cover"] or "").replace("front-500", "front-250"):
-                            b = _fetch_img(u.replace("600x600bb", "300x300bb").replace("500x500-", "250x250-"))
+                            b = _fetch_img(u)
                     except Exception:
                         net = True
             os.makedirs(os.path.dirname(f), exist_ok=True)
@@ -907,10 +1087,73 @@ def cover_bytes(aid):
                 os.replace(f + ".tmp", f)
             elif not net:
                 open(no, "w").close()
+            if not b:
+                deep_want(aid)
             return b
     finally:
         with _imglock:
             _imgbusy.pop(aid, None)
+
+_RULES = []
+def rules_since():
+    """Da quando valgono i controlli attuali: le copertine cercate prima vanno ricontrollate."""
+    if not _RULES:
+        f = os.path.join(IMG_DIR, ".controlli4")
+        os.makedirs(IMG_DIR, exist_ok=True)
+        if not os.path.exists(f):
+            open(f, "w").close()
+        _RULES.append(os.path.getmtime(f))
+    return _RULES[0]
+
+def cover_checked(aid):
+    """Falso se la copertina salvata e' in attesa di essere ricontrollata: il telefono non deve tenerla a lungo."""
+    try:
+        return os.path.getmtime(_img_path(aid)) >= rules_since()
+    except OSError:
+        return False
+
+DEEPQ, _deepset = queue.Queue(400), set()
+def deep_want(aid):
+    """Mette in coda la ricerca piu' lenta. Solo dischi che qualcuno sta guardando, uno alla volta."""
+    with _imglock:
+        if aid in _deepset or DEEPQ.full():
+            return
+        if not _deepset:
+            _deepset.add("")
+            threading.Thread(target=deep_worker, daemon=True).start()
+        _deepset.add(aid)
+        DEEPQ.put_nowait(aid)
+
+def deep_worker():
+    while True:
+        aid = DEEPQ.get()
+        wait_quiet()
+        try:
+            deep_check(aid)
+        except Exception as e:
+            print("Copertina", aid, e, flush=True)
+        with _imglock:
+            _deepset.discard(aid)
+        time.sleep(1.5)
+
+def deep_check(aid):
+    f, no = _img_path(aid), _img_path(aid)[:-4] + ".no"
+    a = one("SELECT cover FROM album WHERE id=?", aid)
+    if a and a["cover"] and os.path.exists(f):   # copertina propria del disco: gia' giusta
+        os.utime(f)
+        return
+    c, sure = cover_state(aid, True)
+    b = _fetch_img(small_url(c)) if c else None
+    if b:
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f + ".tmp", "wb") as o:
+            o.write(b)
+        os.replace(f + ".tmp", f)
+        if os.path.exists(no):
+            os.remove(no)
+    elif sure and not c and os.path.exists(f):   # era di un altro disco: meglio nessuna copertina
+        os.remove(f)
+        open(no, "w").close()
 
 def img_want(ids, prio=1):
     for i in ids:
@@ -1701,7 +1944,7 @@ class H(BaseHTTPRequestHandler):
             return self.send(200 if data is not None else 404, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
         if u.path.startswith("/img/"):
             b = cover_bytes(u.path[5:])
-            return self.send(200 if b else 404, b or b"", "image/png" if b and b[:4] == b"\x89PNG" else "image/jpeg", [("Cache-Control", "public, max-age=2592000" if b else "public, max-age=3600"), ("X-Content-Type-Options", "nosniff")])
+            return self.send(200 if b else 404, b or b"", "image/png" if b and b[:4] == b"\x89PNG" else "image/jpeg", [("Cache-Control", "public, max-age=2592000" if b and cover_checked(u.path[5:]) else "public, max-age=3600"), ("X-Content-Type-Options", "nosniff")])
         # solo i file dell'app: tutto il resto della cartella (account, email, catalogo) non si puo' scaricare
         path = "index.html" if u.path == "/" else u.path[1:]
         if path not in PUBLIC or not os.path.isfile(os.path.join(HERE, path)):
