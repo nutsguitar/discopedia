@@ -1198,7 +1198,7 @@ def api_libmeta(p):
     return out
 
 # ---------------------------------------------------------------- importazione di librerie intere
-MATCH_DB = os.path.join(HERE, "match2.sqlite")   # nome nuovo = indice rifatto da capo
+MATCH_DB = os.path.join(HERE, "match3.sqlite")   # nome nuovo = indice rifatto da capo
 
 def match_rows(a, memo={}):
     """Righe dell'indice per un disco: una per ogni nome con cui il leader puo' essere scritto."""
@@ -1210,7 +1210,7 @@ def match_rows(a, memo={}):
         if n not in memo:
             if len(memo) > 200000:
                 memo.clear()
-            memo[n] = [matching.akey(k) for k in matching.artist_keys(n)]
+            memo[n] = [matching.akey(k) for k in dict.fromkeys(matching.artist_keys(n) + matching.loose_keys(n))]
         keys.update(memo[n])
     if not keys:
         return []
@@ -1226,7 +1226,7 @@ def build_match():
         if os.path.exists(MATCH_DB) and os.path.getmtime(MATCH_DB) >= os.path.getmtime(DB):
             return
         tmp = MATCH_DB + ".tmp"
-        for x in (tmp, os.path.join(HERE, "match.sqlite")):   # il secondo e' l'indice della versione vecchia
+        for x in (tmp, os.path.join(HERE, "match.sqlite"), os.path.join(HERE, "match2.sqlite")):   # gli indici delle versioni vecchie
             if os.path.exists(x):
                 os.remove(x)
         print("Preparo l'indice per le importazioni (qualche minuto, solo la prima volta)...", flush=True)
@@ -1286,15 +1286,95 @@ def match_played(artists, title):
                 top = a
     return top
 
-def match_one(artist, title, year=0):
-    """Il disco del catalogo, o None. near=1: si somiglia ma e' meglio che l'utente controlli."""
+def album_tracks(aid):
+    return {matching.track_key(r["title"]) for r in q("SELECT title FROM track WHERE album=? LIMIT 400", aid)} - {""}
+
+def album_names(a):
+    """Nomi di chi firma il disco e di chi ci suona."""
+    return [clean(l["n"]) for l in leaders_of(a["leaders"])] + [r["name"] for r in q("SELECT DISTINCT p.name FROM credit c JOIN person p ON p.id=c.person WHERE c.album=? AND c.kind IN ('leader','musician')", a["id"])]
+
+def match_by_tracks(artists, title, tr, various):
+    """Quando titolo e artista non bastano: dischi con gli stessi brani. Un brano molto inciso non aiuta e si salta."""
+    keys = {k for a in artists for k in matching.artist_keys(a) + matching.loose_keys(a)}
+    names = matching.artist_names(artists)
+    who = frozenset(w for n in names for w in n)
+    q_ = matching.reduce(matching.forms(title), names)
+    ids = {}
+    for i in fts("fa", "aid", " ".join(w for w in q_[1].split() if w not in matching.LINK)[:200], 25) or []:
+        ids[i] = 2
+    norms = [n for n in dict.fromkeys(norm_title(matching.track_title(t)) for t in tr) if len(n) > 2]
+    # la discografia di chi suona: trova il disco anche quando e' uscito con un altro titolo
+    mine = {}
+    for k in list(dict.fromkeys(k for a in artists[:5] if not matching.is_various(a) for k in matching.artist_keys(a) + matching.loose_keys(a)))[:12]:
+        mine.update((aid, w) for aid, w, f, y in match_albums(k))
+    mine = sorted(mine, key=lambda i: -mine[i])[:250]
+    if mine and len(norms) > 1:
+        ph = lambda v: ",".join("?" * len(v))
+        for h in q("SELECT album, count(DISTINCT norm) n FROM track WHERE album IN (%s) AND norm IN (%s) GROUP BY album" % (ph(mine), ph(norms[:60])), *mine, *norms[:60]):
+            if h["n"] > 1:
+                ids[h["album"]] = ids.get(h["album"], 0) + h["n"]
+    for n in norms[:14]:
+        hit = q("SELECT album FROM track WHERE norm=? LIMIT 80", n)
+        if len(hit) < 80:
+            for i in {h["album"] for h in hit}:
+                ids[i] = ids.get(i, 0) + 1
+    qt, top = {matching.track_key(t) for t in tr}, None
+    for i in sorted(ids, key=lambda x: -ids[x])[:40]:
+        if ids[i] < 2:
+            break
+        a = one("SELECT * FROM album WHERE id=?", i)
+        same = matching.same_tracks(qt, album_tracks(i)) if a else None
+        if not same or same < .7:
+            continue
+        s = matching.score(q_, matching.reduce(matching.forms(atitle(a)), names), who)
+        if not any(keys & set(matching.artist_keys(n) + matching.loose_keys(n)) for n in album_names(a)):
+            if s < 3 or not (various or same > .85):
+                continue
+        r = (s >= 2, min(s, 3), min(a["versions"] or 0, 99999), a["id"])
+        if not top or r > top[0]:
+            top = (r, a)
+    return (top[1], 3 if top[0][0] else 2) if top else (None, 0)
+
+def match_one(artist, title, year=0, tr=(), perf=()):
+    """Il disco del catalogo, o None. near=1: si somiglia ma e' meglio che l'utente controlli.
+    tr = titoli dei brani, perf = chi suona nei brani (per i dischi che lo streaming chiama "Artisti Vari")."""
     artists = [x.strip() for x in (artist or "").split("\x1f") if x.strip()][:12]
     if not artists or not (title or "").strip():
         return None
-    aid, s = matching.best(artists, title[:300], match_albums, year)
-    a = one("SELECT * FROM album WHERE id=?", aid) if aid else None
+    title = title[:300]
+    real = [x for x in artists if not matching.is_various(x)]
+    various = not real
+    if various:   # i veri artisti sono scritti nei brani
+        real = [x for x in perf if not matching.is_various(x)][:12]
+        artists = real + ["Various"]
+    a, s, qt = None, 0, {matching.track_key(t) for t in tr} - {""}
+    top = matching.ranked(artists, title, match_albums, year, wide=len(qt) > 1)
+    if len(qt) > 1:   # si confrontano i brani dei candidati: cosi' due dischi con titoli simili non si scambiano
+        ok, unknown = [], []
+        for sc, w, aid in top[:14]:
+            same = matching.same_tracks(qt, album_tracks(aid))
+            if same is None or .3 <= same < .5:
+                unknown.append((sc, w, aid))
+            elif same >= .5:
+                ok.append((sc >= 3, min(same, .75), w, aid))
+            elif sc >= 3:   # stesso titolo ma brani diversi: forse scritti in un'altra lingua, da controllare
+                unknown.append((1, w, aid))
+        if ok:
+            sure, full, w, aid = max(ok)
+            s = 4 if sure or full >= .75 else 2
+        elif unknown:
+            s, w, aid = max(unknown)
+        if (ok or unknown) and s:
+            a = one("SELECT * FROM album WHERE id=?", aid)
+        if s < 3:
+            b, sb = match_by_tracks(artists, title, tr, various)
+            if b and (sb > s or not a):
+                a, s = b, sb
+    elif top and top[0][0] and not (various and top[0][0] < 3):
+        s = 2 if various else top[0][0]
+        a = one("SELECT * FROM album WHERE id=?", top[0][2])
     if not a:
-        a, s = match_played(artists, title[:300]), 2
+        a, s = match_played(artists, title), 2
     if not a:
         return None
     c = album_card(a)
@@ -1309,6 +1389,65 @@ def api_match(p):
         return {"wait": 1}
     rows = [r.split("\t") for r in (p.get("items") or [""])[0].split("\n") if "\t" in r][:80]
     return {"res": [match_one(r[0], r[1], int(r[2]) if len(r) > 2 and r[2].isdigit() else 0) for r in rows]}
+
+MATCH_LOCK = threading.Lock()   # un disco alla volta: piu' importazioni insieme non rallentano il sito
+
+def post_match(b):
+    """Come api_match, ma con i brani: items = [{a: artisti, t: titolo, y: anno, tr: [brani], p: [chi suona]}]."""
+    if not os.path.exists(MATCH_DB):
+        return {"wait": 1}
+    txt = lambda v, n: [str(x)[:300] for x in (v if isinstance(v, list) else [])[:n]]
+    out = []
+    for x in (b.get("items") or [])[:80]:
+        y = str(x.get("y") or "")
+        with MATCH_LOCK:
+            out.append(match_one("\x1f".join(txt(x.get("a"), 12)), str(x.get("t") or ""), int(y) if re.fullmatch(r"\d{4}", y) else 0, txt(x.get("tr"), 60), txt(x.get("p"), 12)))
+    return {"res": out}
+
+def post_same(b):
+    """Dischi doppi in una libreria: {doppione: disco da tenere}. Due schede sono lo stesso disco se hanno
+    un artista in comune, lo stesso titolo e gli stessi brani (o, senza brani, lo stesso anno)."""
+    ids = list(dict.fromkeys(str(x)[:20] for x in (b.get("ids") or [])[:3000]))
+    groups, A = {}, {}
+    for i in range(0, len(ids), 400):
+        ch = ids[i:i + 400]
+        for a in q("SELECT id, title, leaders, versions, formats, year FROM album WHERE id IN (%s)" % ",".join("?" * len(ch)), *ch):
+            names = [clean(l["n"]) for l in leaders_of(a["leaders"])]
+            rows = match_rows(a)
+            if not rows:
+                continue
+            a["f"], a["w"], a["names"] = matching.forms(atitle(a)), rows[0][2], names
+            A[a["id"]] = a
+            for k in {k for n in names for k in matching.artist_keys(n)}:
+                groups.setdefault(k, []).append(a["id"])
+    to, tr = {}, {}
+    def tracks(i):
+        if i not in tr:
+            tr[i] = album_tracks(i)
+        return tr[i]
+    for g in groups.values():
+        g.sort(key=lambda i: (-A[i]["w"], i))
+        for n, i in enumerate(g):
+            for k in g[n + 1:]:
+                if i in to or k in to:
+                    continue
+                a, d = A[i], A[k]
+                names = matching.artist_names(a["names"] + d["names"])
+                if matching.score(matching.reduce(a["f"], names), matching.reduce(d["f"], names), frozenset(w for x in names for w in x)) < 3:
+                    continue
+                same = matching.same_tracks(tracks(i), tracks(k))
+                if not (same is None and a["year"] and a["year"] == d["year"] or (same or 0) >= .75):
+                    continue
+                if d["year"] and (a["year"] or 9999) > d["year"] and (d["versions"] or 0) * 3 >= (a["versions"] or 0):   # si tiene l'originale
+                    to[i] = k
+                    break
+                to[k] = i
+    for k in to:   # se anche il disco tenuto era un doppione, si va a quello finale
+        while to[k] in to:
+            to[k] = to[to[k]]
+    return {"same": to}
+
+POSTS = {"match": post_match, "same": post_same}
 
 ROUTES = {"search": api_search, "album": api_album, "artist": api_artist, "pair": api_pair, "label": api_label, "home": api_home, "wiki": api_wiki, "constellation": api_constellation, "suggest": api_suggest, "tunes": api_tunes, "tune": api_tune, "who": api_who, "stars": api_stars, "links": api_links, "cover": api_cover, "libmeta": api_libmeta, "match": api_match, "config": api_config, "site": api_site}
 
@@ -1368,7 +1507,8 @@ class H(BaseHTTPRequestHandler):
         return self.send(200 if data is not None else 404, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8", extra)
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
-        if not u.path.startswith("/api/s/"):
+        fn = POSTS.get(u.path[5:]) if u.path.startswith("/api/") else None
+        if not fn and not u.path.startswith("/api/s/"):
             return self.send(404, b"", "text/plain")
         n = int(self.headers.get("Content-Length") or 0)
         if n > 2_000_000:
@@ -1377,6 +1517,11 @@ class H(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}")
         except Exception:
             body = {}
+        if fn:
+            try:
+                return self.send(200, json.dumps(fn(body if isinstance(body, dict) else {}), ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            except Exception as e:
+                return self.send(500, json.dumps({"error": str(e)}).encode(), "application/json")
         return self.social(u.path[7:], "POST", {}, body if isinstance(body, dict) else {})
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)

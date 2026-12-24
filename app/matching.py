@@ -7,7 +7,7 @@ import difflib, hashlib, re, unicodedata
 
 NUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
        "i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6, "vii": 7, "viii": 8, "ix": 9, "x": 10}
-WORDN = {"two": "2", "three": "3", "four": "4", "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10", "ii": "2", "iii": "3", "iv": "4", "vi": "6", "vii": "7", "viii": "8", "ix": "9"}
+WORDN = {"first": "1st", "second": "2nd", "third": "3rd", "fourth": "4th", "fifth": "5th", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10", "ii": "2", "iii": "3", "iv": "4", "vi": "6", "vii": "7", "viii": "8", "ix": "9"}
 _N = r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten|viii|vii|vi|iv|ix|iii|ii|i|v|x)"
 _VOL = re.compile(r"(?:\b(?:volumes?|vols?|parts?|pts?|nos?|numbers?|edition)\b\.?\s*|#\s*)" + _N + r"\b(?:\s*(?:and|&|-|\+|,)\s*" + _N + r"\b)?", re.I)
 # parole che parlano dell'edizione, non del disco
@@ -23,10 +23,17 @@ _TAIL = re.compile(r"\s+[-–—/]\s+[^-–—/]*(remaster|deluxe|edition|bonus|
 _SEG = re.compile(r"\s*:\s+|\s+[-–—/~]+\s+|\s*[\|…•·]\s*|\.\.\.\s*|\s*/\s*")
 GROUP = {"trio", "quartet", "quartets", "quintet", "sextet", "septet", "octet", "orchestra", "band", "group", "ensemble", "bigband"}
 LINK = {"live", "at", "in", "and", "of", "on", "from", "by", "with", "to", "for", "recorded"}
+NICK = {"tony": "anthony", "mike": "michael", "bill": "william", "bob": "robert", "jim": "james", "jimmy": "james", "joe": "joseph",
+        "dave": "david", "steve": "steven", "tom": "thomas", "ben": "benjamin", "ed": "edward", "eddie": "edward", "dan": "daniel",
+        "danny": "daniel", "nick": "nicholas", "chris": "christopher", "matt": "matthew", "fred": "frederick", "freddie": "frederick",
+        "ron": "ronald", "ken": "kenneth", "kenny": "kenneth", "sam": "samuel", "charlie": "charles", "johnny": "john"}
+GENERIC = {"and", "his", "her", "of", "with", "jazz", "all", "star", "stars", "feat", "big", "les", "los", "las", "di", "de", "da", "del", "el", "la", "le",
+           "new", "original", "various", "orquesta", "club", "friends", "company", "cast"}
+VARIOUS = {"various", "variousartists", "variousartist", "variousinterpret", "artistivari", "variosartistas", "vvaa", "varios", "variosinterpretes", "diversosartistas", "vari", "autorivari", "interpretivari"}
 STOP = {"the", "a", "an"}
 WEAK = {"live", "at", "in", "and", "of", "on", "with", "for", "to", "from", "by", "plays", "play", "his", "her", "complete", "recordings", "recording",
         "sessions", "session", "song", "songs", "sings", "concert", "album", "best", "essential", "collection", "greatest", "hits", "very", "jazz", "ballads", "standards",
-        "volume", "music", "new", "great", "performances", "years", "singles", "studio", "masters", "original", "classic", "classics", "anthology", "retrospective"}
+        "volume", "music", "new", "ep", "record", "records", "great", "performances", "years", "singles", "studio", "masters", "original", "classic", "classics", "anthology", "retrospective"}
 _GRPN = re.compile(r"\s+(trio|quartet|quintet|sextet|septet|octet|orchestra|big band|band|group|ensemble)s?$", re.I)
 _SPLIT = re.compile(r"\s*(?:;|,|/|\s[-–]\s|\s&\s|\s\+\s|\sand\s|\swith\s|\sfeat(?:uring|\.)?\s|\se\s|\sy\s)\s*", re.I)
 _HIS = re.compile(r"\s(?:and|&|with)\s(?:his|her|the|their|orchestra)\b.*$", re.I)
@@ -62,6 +69,29 @@ def artist_keys(name):
         part = part.strip()
         if len(part) > 3 and " " in part:
             add(part)
+    return out
+
+def loose_keys(name):
+    """Chiavi piu' larghe: soprannomi, secondi nomi, gruppi ("Ivan 'Boogaloo' Joe Jones" = "Boogaloo Joe Jones",
+    "Chris Potter Underground" = "Chris Potter"). Chi si trova solo cosi' va confermato (vedi best)."""
+    name = re.sub(r"\s\(\d+\)$", "", name or "").replace("ø", "o").replace("Ø", "O").replace("æ", "ae")
+    name = re.sub(r"(\w\w)['’]s\b", r"\1", name)   # "Art Blakey's Big Band"
+    out = []
+    for part in dict.fromkeys([name] + _SPLIT.split(name)):
+        n = tokens(re.sub(r"[\"“”„][^\"“”„]*[\"“”„]|\s'[^']+'\s", " ", re.sub(r",?\s(?:jr|sr)\b\.?", "", part, flags=re.I)))
+        while len(n) > 2 and n[-1] in GROUP | {"big"}:
+            n.pop()
+        if not 2 <= len(n) <= 6:
+            continue
+        n[0] = NICK.get(n[0], n[0])
+        v = [n]
+        if len(n) > 2:
+            v += [n[:2], n[-2:], [n[0], n[-1]], [NICK.get(n[-2], n[-2]), n[-1]]]
+        for x in v:
+            if not set(x) & (GROUP | GENERIC) and all(len(w) > 1 for w in x):
+                k = "".join(x)
+                if len(k) > 5 and k not in out:
+                    out.append(k)
     return out
 
 def akey(k):
@@ -175,6 +205,9 @@ def score(q, c, who=frozenset()):
         return min(top, 3 if len(la) > 1 else 2) if top > 2 or sa else 0
     if A == B and sa:
         return min(top, 3 if len(A) > 3 else 2)
+    yr = lambda f: {w for w in f.split() if w not in LINK and not (w.isdigit() and len(w) == 4)}
+    if yr(qf) == yr(cf) and yr(qf) - who:   # stesso titolo, con le parentesi scritte da una parte sola
+        return min(top, 3)
     if top == 2 and not only_year:
         return 0
     if na and top > 2 and A - who - GROUP == B - who - GROUP and (qw <= cw or cw <= qw):   # "Peterson-Grappelli Quartet Vol. 1"
@@ -184,7 +217,7 @@ def score(q, c, who=frozenset()):
             t = set(link(g.split()))
             if g != l and t | nums(y) == y and strong(t) and (len(g.split()) > 1 or len(g) > 4):
                 return 2
-    if sa and sa == strong(b) and (len(sa) > 1 or A ^ B <= {"complete", "recordings", "sessions"}):
+    if sa and sa == strong(b) and (len(sa) > 1 or A ^ B <= {"complete", "recordings", "sessions", "ep", "record", "records"}):
         return 2
     if top > 2 and sa and len(a) > 1 and len(b) > 1:
         for x, y, lim in ((ql, cl, .9), (qf, cf, .94)):
@@ -193,31 +226,68 @@ def score(q, c, who=frozenset()):
                 return 1
     return 0
 
-def best(artists, title, rows, year=0):
-    """Il disco giusto tra quelli degli artisti dati. rows(chiave) -> [(id, peso, forme, anno)]."""
+def ranked(artists, title, rows, year=0, wide=False):
+    """I dischi degli artisti dati che somigliano al titolo, dal migliore: [(punteggio, peso, id)].
+    rows(chiave) -> [(id, peso, forme, anno)]. wide: anche titoli che hanno solo una parte in comune (punteggio 0)."""
     names = artist_names(artists)
     who = frozenset(w for n in names for w in n)
     q = reduce(forms(title), names)
     if not q[0]:
-        return None, 0
+        return []
     need = set(q[1].split()) - LINK
     first = set(artist_keys(artists[0]))
     if len(artists) == 1:   # "A, B & C" scritto in un solo testo: il primo nome e' il principale
         first = set(artist_keys(_SPLIT.split(artists[0])[0])) | {"".join(tokens(artists[0]))}
-    top = None
+    out = {}
     # nome dell'artista scritto attaccato o titolo di una sola parola di servizio: si confronta con tutto
     need = need or set(q[1].split())
-    for k in dict.fromkeys(k for a in artists for k in artist_keys(a)):
+    for k in dict.fromkeys([k for a in artists for k in artist_keys(a)] + [k for a in artists for k in loose_keys(a)]):
         for aid, w, f, y in rows(k):
             if need.isdisjoint(f[1].split()) and q[1].replace(" ", "") != f[1].replace(" ", ""):
                 continue
             s = score(q, reduce(f, names) if names else f, who)
-            if not s:
+            if not s and not (wide and _close(q, reduce(f, names))):
                 continue
             if k not in first:   # trovato solo tramite un artista secondario
                 s = min(s, 2)
             # a parita' di titolo vince il disco con piu' edizioni, con un aiuto a chi ha lo stesso anno o titolo identico
             r = (min(s, 4), w + (5 if s == 5 else 0) + (60 if year and y and abs(year - y) < 2 else 0))
-            if not top or r > top[0]:
-                top = (r, aid)
-    return (top[1], top[0][0]) if top else (None, 0)
+            if r > out.get(aid, (-1,)):
+                out[aid] = r
+    return sorted(((a, b, aid) for aid, (a, b) in out.items()), reverse=True)
+
+def best(artists, title, rows, year=0):
+    """Il disco giusto (id, punteggio) o (None, 0)."""
+    top = ranked(artists, title, rows, year)
+    return (top[0][2], top[0][0]) if top else (None, 0)
+
+def is_various(name):
+    return "".join(tokens(name)) in VARIOUS
+
+def _close(q, c):
+    """I due titoli hanno abbastanza parole in comune da valere un confronto dei brani?"""
+    a, b = set(q[1].split()) - LINK, set(c[1].split()) - LINK
+    n = len(a & b)
+    return bool(n) and n >= .5 * min(len(a), len(b))
+
+_TKJ = re.compile(r"\s[-–—]\s.*(remaster|live|mono|stereo|version|take|edition|instrumental|bonus|record|digital|edit|\bmix|\d{4}).*$", re.I)
+def track_title(t):
+    return _TKJ.sub("", (t or "").replace("’", "'").replace("‘", "'"))
+
+def track_key(t):
+    t = re.sub(r"\(.*?\)|\[.*?\]", " ", track_title(t)) if not re.match(r"\s*[(\[]", t or "") else track_title(t)
+    return "".join(tokens(t))
+
+def same_tracks(a, b):
+    """Quanto due scalette coincidono (0-1), anche se una ha brani aggiunti dalle ristampe. None = non si puo' dire."""
+    a, b = {x for x in a if x}, {x for x in b if x}
+    if len(a) < 2 or len(b) < 2:
+        return None
+    if len(a) > len(b):
+        a, b = b, a
+    n = len(a & b)
+    rest = b - a
+    n += sum(1 for x in a - b if len(x) > 7 and any(y.startswith(x) or (len(y) > 7 and x.startswith(y)) or difflib.SequenceMatcher(None, x, y).ratio() > .85 for y in rest))
+    n = min(n, len(a))
+    cover = n / len(a)
+    return cover if n / len(b) >= .4 or cover < .5 else cover * .5   # un brano di un cofanetto enorme non basta
