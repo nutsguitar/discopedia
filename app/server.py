@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Discopedia: server locale. Avvio: python3 server.py   poi apri http://localhost:8000"""
-import json, os, re, sqlite3, sys, threading, urllib.error, urllib.parse, urllib.request, webbrowser
+import json, os, random, re, shutil, signal, sqlite3, ssl, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, webbrowser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from functools import lru_cache
 import social
@@ -15,10 +15,21 @@ DB = os.path.join(HERE, "catalog.sqlite")
 PORT = int(os.environ.get("PORT", "8000"))
 UA = "Discopedia/0.4 ( enricolenociguitar@gmail.com )"
 local = threading.local()
+# una sola configurazione sicura per tutte le connessioni in uscita: crearla ogni volta costa molto su un server piccolo
+urllib.request.install_opener(urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context())))
+
+LIMIT = 40   # secondi: oltre, una lettura del catalogo si interrompe invece di bloccare tutti gli altri
+def _late():
+    return 1 if time.time() > getattr(local, "until", float("inf")) else 0
+
+def open_ro(path):
+    c = sqlite3.connect("file:%s?mode=ro" % path, uri=True, check_same_thread=False, timeout=20)
+    c.set_progress_handler(_late, 20000)
+    return c
 
 def db():
     if not hasattr(local, "c"):
-        local.c = sqlite3.connect("file:%s?mode=ro" % DB, uri=True, check_same_thread=False)
+        local.c = open_ro(DB)
         local.c.row_factory = sqlite3.Row
     return local.c
 
@@ -154,101 +165,241 @@ def clean(n):
 
 # ---------------------------------------------------------------- API
 # ---------------------------------------------------------------- velocita' su server piccoli
-SEARCH_DB = os.path.join(HERE, "search.sqlite")
+SEARCH_DB = os.path.join(HERE, "search2.sqlite")   # nome nuovo = indice rifatto da capo
+OLD_SEARCH = os.path.join(HERE, "search.sqlite")    # indice della versione precedente: serve finche' il nuovo non e' pronto
+POOLS_F = os.path.join(HERE, "pools.json")
 POOLS = {}
 
+def is_fresh(path):
+    return os.path.exists(path) and os.path.getmtime(path) >= os.path.getmtime(DB)
+
 def build_search():
-    """Indice di ricerca a parole (FTS5): costruito una volta in sottofondo, poi la ricerca e' istantanea."""
-    try:
-        if os.path.exists(SEARCH_DB) and os.path.getmtime(SEARCH_DB) >= os.path.getmtime(DB):
-            return
-        tmp = SEARCH_DB + ".tmp"
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        print("Preparo l'indice di ricerca (qualche minuto, solo la prima volta)...", flush=True)
-        s = sqlite3.connect(tmp)
-        s.execute("ATTACH ? AS c", (DB,))
-        s.executescript("""
-CREATE VIRTUAL TABLE fa USING fts5(title, aid UNINDEXED, rk UNINDEXED, tokenize='unicode61 remove_diacritics 2');
-CREATE VIRTUAL TABLE fp USING fts5(name, pid UNINDEXED, rk UNINDEXED, tokenize='unicode61 remove_diacritics 2');
-INSERT INTO fa(title,aid,rk) SELECT title,id,versions FROM c.album;
-INSERT INTO fp(name,pid,rk) SELECT name,id,n_albums FROM c.person WHERE id NOT IN (SELECT gid FROM c.group_lead);
-CREATE VIRTUAL TABLE ft USING fts5(title, norm UNINDEXED, rk UNINDEXED, tokenize='unicode61 remove_diacritics 2');
-INSERT INTO ft(title,norm,rk) SELECT title,norm,n FROM c.tune;""")
-        s.commit()
-        s.execute("DETACH c")
-        s.execute("INSERT INTO fa(fa) VALUES('optimize')")
-        s.execute("INSERT INTO fp(fp) VALUES('optimize')")
-        s.execute("INSERT INTO ft(ft) VALUES('optimize')")
-        s.commit()
-        s.close()
-        os.replace(tmp, SEARCH_DB)
-        print("Indice di ricerca pronto.", flush=True)
-    except Exception as e:
-        print("Indice di ricerca non creato:", e, flush=True)
+    """Indice di ricerca a parole (FTS5). Le righe sono scritte dalla piu' alla meno diffusa: cosi' i primi risultati
+    si trovano subito, senza leggere dal disco tutte le corrispondenze (con "jo" erano centinaia di MB)."""
+    if is_fresh(SEARCH_DB):
+        return
+    tmp = SEARCH_DB + ".tmp"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    free = shutil.disk_usage(HERE).free / 1e9
+    if free < 4:   # meglio tenere l'indice vecchio che riempire il disco
+        raise RuntimeError("servono 4 GB liberi sul disco, ce ne sono %.1f" % free)
+    print("Preparo l'indice di ricerca (in sottofondo, solo la prima volta)...", flush=True)
+    s = sqlite3.connect(tmp)
+    s.create_function("atitle", 2, lambda i, t: atitle({"id": i, "title": t}), deterministic=True)
+    s.execute("ATTACH ? AS c", (DB,))
+    s.executescript("""
+PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-48000;
+CREATE VIRTUAL TABLE fa USING fts5(title, aid UNINDEXED, y UNINDEXED, prefix='2 3', columnsize=0, tokenize='unicode61 remove_diacritics 2');
+CREATE VIRTUAL TABLE fp USING fts5(name, pid UNINDEXED, n UNINDEXED, inst UNINDEXED, y0 UNINDEXED, y1 UNINDEXED, prefix='2 3', columnsize=0, tokenize='unicode61 remove_diacritics 2');
+CREATE VIRTUAL TABLE ft USING fts5(title, norm UNINDEXED, prefix='2 3', columnsize=0, tokenize='unicode61 remove_diacritics 2');
+INSERT INTO fa(title,aid,y) SELECT atitle(id,title),id,year FROM c.album ORDER BY versions DESC;
+INSERT INTO ft(title,norm) SELECT title,norm FROM c.tune ORDER BY n DESC;
+-- chi suona in quali dischi: per trovare artista+titolo e dischi insieme senza aprire le schede una a una
+CREATE TABLE al(aid TEXT PRIMARY KEY, rid INTEGER, y INTEGER) WITHOUT ROWID;
+INSERT OR IGNORE INTO al SELECT aid,rowid,y FROM fa ORDER BY aid;
+CREATE TABLE pc(person INTEGER, rid INTEGER, comp INTEGER, y INTEGER, PRIMARY KEY(person,rid)) WITHOUT ROWID;
+INSERT OR IGNORE INTO pc SELECT k.person,al.rid,k.comp,al.y FROM c.credit k CROSS JOIN al ON al.aid=k.album
+  WHERE k.kind IN ('leader','musician') AND k.person IS NOT NULL ORDER BY k.person,al.rid,k.comp;
+INSERT INTO fp(name,pid,n,inst,y0,y1) SELECT p.name,p.id,p.n_albums,p.instrument,r.a,r.b FROM c.person p
+  LEFT JOIN (SELECT person,min(y) a,max(y) b FROM pc GROUP BY person) r ON r.person=p.id
+  WHERE p.id NOT IN (SELECT gid FROM c.group_lead) ORDER BY p.n_albums DESC;
+DROP TABLE al;
+INSERT INTO fa(fa) VALUES('optimize'); INSERT INTO fp(fp) VALUES('optimize'); INSERT INTO ft(ft) VALUES('optimize');""")
+    s.commit()
+    s.close()
+    os.replace(tmp, SEARCH_DB)
+    if os.path.exists(OLD_SEARCH):
+        os.remove(OLD_SEARCH)
+    print("Indice di ricerca pronto.", flush=True)
 
 def fts_query(s):
     words = re.findall(r"\w+", s.lower())
     return " ".join('"%s"*' % w for w in words[:8]) if words else None
 
-def fts(table, col, s, n):
-    if not os.path.exists(SEARCH_DB):
-        return None
+def sdb():
+    """L'indice di ricerca, o None se non e' ancora pronto."""
     if not hasattr(local, "s"):
-        local.s = sqlite3.connect("file:%s?mode=ro" % SEARCH_DB, uri=True, check_same_thread=False)
+        if not os.path.exists(SEARCH_DB):
+            return None
+        local.s = open_ro(SEARCH_DB)
+        local.s.row_factory = sqlite3.Row
+    return local.s
+
+def fts(table, col, s, n):
     qs = fts_query(s)
     if not qs:
         return []
     try:
-        return [r[0] for r in local.s.execute("SELECT %s FROM %s WHERE %s MATCH ? ORDER BY CAST(rk AS INTEGER) DESC LIMIT %d" % (col, table, table, n), (qs,))]
+        if sdb():
+            return [r[0] for r in sdb().execute("SELECT %s FROM %s WHERE %s MATCH ? ORDER BY rowid LIMIT %d" % (col, table, table, n), (qs,))]
+        if not os.path.exists(OLD_SEARCH):
+            return []   # primissimo avvio: meglio nessun risultato per qualche minuto che rileggere tutto il catalogo a ogni lettera
+        c = open_ro(OLD_SEARCH)
+        try:   # indice vecchio: si guardano al massimo 8000 corrispondenze
+            return [r[0] for r in c.execute("SELECT x FROM (SELECT %s x, rk FROM %s WHERE %s MATCH ? LIMIT 8000) ORDER BY CAST(rk AS INTEGER) DESC LIMIT %d" % (col, table, table, n), (qs,))]
+        finally:
+            c.close()
     except sqlite3.Error:
-        return None
+        check_time()
+        return []
+
+class Late(Exception):
+    pass
+def check_time():
+    if _late():
+        raise Late("busy")
+
+def people_named(s, n):
+    """Musicisti per nome, gia' con numero di dischi e anni di attivita'."""
+    qs = fts_query(s)
+    if qs and sdb():
+        try:
+            return [dict(r) for r in sdb().execute("SELECT pid id, name, inst instrument, n n_albums, y0, y1 FROM fp WHERE fp MATCH ? ORDER BY rowid LIMIT %d" % n, (qs,))]
+        except sqlite3.Error:
+            check_time()
+            return []
+    return [x for x in (one("SELECT id,name,instrument,n_albums FROM person WHERE id=?", i) for i in fts("fp", "pid", s, n)) if x]
 
 def build_pools():
-    """Liste pronte per Home ed Esplora: evitano di rileggere tutto il catalogo a ogni visita."""
+    """Liste pronte per Home ed Esplora, salvate su disco: dopo un riavvio ci sono subito."""
+    if is_fresh(POOLS_F):
+        return
+    P = {}
+    big = [(r["versions"], r["id"], r["comp"]) for r in q("SELECT id, versions, comp FROM album WHERE cover IS NOT NULL AND versions>=8")]
+    P["picks"] = [i for v, i, c in big if not c]
+    if len(P["picks"]) > 20000:
+        P["picks"] = random.sample(P["picks"], 20000)
+    P["top"] = [i for v, i, c in sorted(big, reverse=True)[:12000] if v >= 25]
+    P["stars"] = [dict(r, name=clean(r["name"])) for r in q("SELECT id, name, instrument FROM person WHERE n_albums >= 120 AND instrument <> ''")
+                  if not re.search(r"orchestra|quartet|quintet|trio|band|ensemble|sextet|group|\bthe\b", r["name"], re.I)]
+    P["labels"] = q("SELECT label n, count(*) k FROM album WHERE label<>'' GROUP BY label ORDER BY k DESC LIMIT 12")
+    P["stats"] = one("SELECT (SELECT count(*) FROM album) albums, (SELECT count(*) FROM person) people")
+    with open(POOLS_F + ".tmp", "w") as f:
+        json.dump(P, f)
+    os.replace(POOLS_F + ".tmp", POOLS_F)
+    print("Home ed Esplora pronte.", flush=True)
+
+def load_pools():
     try:
-        P = {}
-        P["picks"] = [r["id"] for r in q("SELECT id FROM album WHERE cover IS NOT NULL AND versions>=8 AND comp=0")]
-        P["stars"] = [dict(r, name=clean(r["name"])) for r in q("SELECT id, name, instrument FROM person WHERE n_albums >= 120 AND instrument <> ''")
-                          if not re.search(r"orchestra|quartet|quintet|trio|band|ensemble|sextet|group|\bthe\b", r["name"], re.I)]
-        P["labels"] = q("SELECT label n, count(*) k FROM album WHERE label<>'' GROUP BY label ORDER BY k DESC LIMIT 12")
-        P["stats"] = one("SELECT (SELECT count(*) FROM album) albums, (SELECT count(*) FROM person) people")
-        POOLS.update(P)  # tutto insieme: nessuna richiesta vede liste a meta'
-        print("Home ed Esplora pronte.", flush=True)
-    except Exception as e:
-        print("Liste non pronte:", e, flush=True)
+        with open(POOLS_F) as f:
+            P = json.load(f)
+        random.shuffle(P["picks"])
+        POOLS.update(P)
+    except (OSError, ValueError, KeyError):
+        pass
+
+# ---------------------------------------------------------------- lavori pesanti: in un processo a parte, che cede il passo a chi usa il sito
+BUSY = {"n": 0, "t": 0.0}      # richieste in corso e ora dell'ultima
+_busylock = threading.Lock()
+BUILD = {"p": None, "hold": 0, "killed": False}
+_buildlock = threading.Lock()
+
+def in_use():
+    return BUSY["n"] > 0 or time.time() - BUSY["t"] < 1.5
+
+def wait_quiet(most=20):
+    """Aspetta che nessuno stia usando il sito (ma non all'infinito)."""
+    t = time.time()
+    while in_use() and time.time() - t < most:
+        time.sleep(0.3)
+
+def todo_build():
+    return [n for n, ok in (("liste", is_fresh(POOLS_F)), ("ricerca", is_fresh(SEARCH_DB)), ("importazioni", is_fresh(MATCH_DB)), ("persone", os.path.exists(PEOPLE_DB))) if not ok]
+
+def build_main():
+    """Processo a parte (server.py --indici)."""
+    try:
+        os.nice(19)
+    except OSError:
+        pass
+    try:   # se il sito si ferma, anche questo processo finisce subito
+        import ctypes
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL)
+    except (OSError, AttributeError):
+        pass
+    lock = open(os.path.join(HERE, "indici.lock"), "w")
+    try:   # uno alla volta: due insieme rovinerebbero i file
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:
+        pass
+    except OSError:
+        sys.exit("La preparazione e' gia' in corso.")
+    bad = 0
+    for f in (build_pools, build_search, build_match, get_people):
+        try:
+            f()
+        except Exception as e:
+            bad = 1
+            print("Preparazione non riuscita (%s): %s" % (f.__name__, e), flush=True)
+    sys.exit(bad)
+
+def run_build():
+    """Prepara cio' che manca. Mentre qualcuno usa il sito il processo sta fermo: al massimo 20 secondi, poi avanza per 4."""
+    fails = 0
+    while todo_build() and fails < 3:
+        with _buildlock:
+            p = None
+            if not BUILD["hold"]:
+                p = BUILD["p"] = subprocess.Popen([sys.executable, "-u", os.path.abspath(__file__), "--indici"])
+        if p is None:
+            time.sleep(0.5)
+            continue
+        stopped, since, until, lists = False, 0, 0, POOLS.get("picks")
+        while p.poll() is None:
+            now = time.time()
+            want = in_use() and now >= until
+            if stopped and want and now - since > 20:
+                want, until = False, now + 4
+            if want != stopped:
+                try:
+                    p.send_signal(signal.SIGSTOP if want else signal.SIGCONT)
+                except OSError:
+                    pass
+                stopped, since = want, now
+            if not lists and os.path.exists(POOLS_F):
+                load_pools()
+                lists = POOLS.get("picks")
+            time.sleep(0.2)
+        with _buildlock:
+            BUILD["p"], ours = None, BUILD["killed"]
+            BUILD["killed"] = False
+        if not ours and todo_build():   # non riuscita: si riprova con calma, poi al prossimo avvio
+            fails += 1
+            time.sleep(30)
+    load_pools()
+    match_albums.cache_clear()
+    _person_named.cache_clear()
+
+class no_build:
+    """Mentre si scrive nel catalogo la preparazione si ferma e poi riparte: altrimenti lo terrebbe occupato e nessuno potrebbe leggerlo."""
+    def __enter__(self):
+        with _buildlock:
+            BUILD["hold"] += 1
+            p = BUILD["p"]
+            if p and p.poll() is None:
+                BUILD["killed"] = True
+                p.kill()
+                p.wait()
+    def __exit__(self, *a):
+        with _buildlock:
+            BUILD["hold"] -= 1
 
 def warmup():
-    build_pools()
-    prewarm()
     try:
-        before = os.path.getmtime(DB)
         apply_patches()
-        if os.path.getmtime(DB) != before:
-            build_pools()
     except Exception as e:
         print("Correzioni non applicate:", e, flush=True)
-    build_search()
-    build_match()
-    get_people()
-    prewarm_top()
+    run_build()
+    prewarm()
 
 def api_search(p):
     s = (p.get("q") or [""])[0].strip()
     if len(s) < 2:
         return {"albums": [], "people": []}
-    ids_a, ids_p = fts("fa", "aid", s, 30), fts("fp", "pid", s, 20)
-    if ids_a is not None:
-        al = [a for a in (one("SELECT * FROM album WHERE id=?", i) for i in ids_a) if a]
-        pe = [x for x in (one("SELECT id,name,instrument,n_albums FROM person WHERE id=?", i) for i in ids_p) if x]
-    else:
-        like = "%" + s.replace("%", "") + "%"
-        al = q("SELECT * FROM album WHERE title LIKE ? ORDER BY versions DESC LIMIT 30", like)
-        pe = q("SELECT id,name,instrument,n_albums FROM person WHERE name LIKE ? AND id NOT IN (SELECT gid FROM group_lead) ORDER BY n_albums DESC LIMIT 20", like)
-    for x in pe:
-        r = one("""SELECT min(a.year) y0, max(a.year) y1 FROM credit c JOIN album a ON a.id=c.album
-                   WHERE c.person=? AND c.kind IN ('leader','musician') AND a.year IS NOT NULL""", x["id"])
-        x["y0"], x["y1"] = (r or {}).get("y0"), (r or {}).get("y1")
+    al = [a for a in (one("SELECT * FROM album WHERE id=?", i) for i in fts("fa", "aid", s, 30)) if a]
+    pe = people_named(s, 20)
     out = {"albums": [album_card(a) for a in al], "people": pe}
     try:
         smart_search(s, out)
@@ -267,13 +418,9 @@ def _person_named(key):
     ws = key.split()
     if not ws or ws[0] in STOPW or ws[-1] in STOPW or (len(ws) == 1 and len(ws[0]) < 4) or len(ws) > 4:
         return None
-    ids = fts("fp", "pid", key, 25)
-    if ids is None:
-        ids = [r["id"] for r in q("SELECT id FROM person WHERE name LIKE ? ORDER BY n_albums DESC LIMIT 25", "%" + key + "%")]
     best = None
-    for i in ids:
-        x = one("SELECT id, name, n_albums FROM person WHERE id=?", i)
-        if not x or (x["n_albums"] or 0) < 2:
+    for x in people_named(key, 25):
+        if (x["n_albums"] or 0) < 2:
             continue
         nw = _words(clean(x["name"]))
         if len(ws) == 1:
@@ -311,6 +458,30 @@ def _title_by(tw, who):
         if a and any(_words(clean(l["n"])) == [who] or _words(l["n"])[:2] == [who, "and"] for l in leaders_of(a["leaders"])):
             yield a
 
+def by_rid(ids):
+    """Schede complete dai numeri di riga dell'indice, nello stesso ordine."""
+    out = []
+    for i in ids:
+        r = sdb().execute("SELECT aid FROM fa WHERE rowid=?", (i,)).fetchone()
+        a = one("SELECT * FROM album WHERE id=?", r["aid"]) if r else None
+        if a:
+            out.append(a)
+    return out
+
+def artist_albums(pid, tw):
+    """Dischi in cui suona questa persona e con queste parole nel titolo, dal piu' diffuso."""
+    if sdb():
+        mine = {r["rid"] for r in sdb().execute("SELECT rid FROM pc WHERE person=?", (pid,))}
+        ids = []
+        for r in sdb().execute("SELECT rowid i FROM fa WHERE fa MATCH ? ORDER BY rowid", (fts_query(" ".join(tw)),)) if mine else ():
+            if r["i"] in mine:
+                ids.append(r["i"])
+                if len(ids) >= 40:
+                    break
+        return by_rid(ids)
+    return q("""SELECT DISTINCT a.* FROM credit c JOIN album a ON a.id=c.album
+                WHERE c.person=? AND c.kind IN ('leader','musician') ORDER BY a.versions DESC LIMIT 3000""", pid)
+
 def smart_search(s, out):
     """'kind of blue miles davis' -> album di quell'artista; 'wynton kelly paul chambers' -> dischi insieme."""
     parts = [p for p in re.split(r"\s*(?:,|&|\+|/|\bcon\b|\bwith\b|\band\b|\by\b|\be\b)\s*", s, flags=re.I) if p.strip()]
@@ -329,6 +500,13 @@ def smart_search(s, out):
         pa = person_named(x)
         pb = person_named(y) if pa else None
         if pa and pb and pa["id"] != pb["id"]:
+            if sdb():
+                ids = [r["rid"] for r in sdb().execute("""SELECT x.rid FROM pc x CROSS JOIN pc y ON y.person=? AND y.rid=x.rid
+                       WHERE x.person=? AND x.comp=0 ORDER BY x.y IS NULL, x.y""", (pb["id"], pa["id"]))]
+                if ids:
+                    out["pair"] = {"a": pa, "b": pb, "albums": [album_card(a) for a in by_rid(ids[:30])], "n": len(ids)}
+                    return
+                continue
             r = api_pair({"a": [str(pa["id"])], "b": [str(pb["id"])]})
             if r["albums"]:
                 out["pair"] = {"a": pa, "b": pb, "albums": r["albums"][:30], "n": len(r["albums"])}
@@ -342,12 +520,7 @@ def smart_search(s, out):
             pa = person_named(who)
             if not pa or not tw:
                 continue
-            hits = []
-            for a in q("""SELECT DISTINCT a.* FROM credit c JOIN album a ON a.id=c.album
-                          WHERE c.person=? AND c.kind IN ('leader','musician') ORDER BY a.versions DESC LIMIT 3000""", pa["id"]):
-                aw = _words(atitle(a))
-                if all(any(t.startswith(w) for t in aw) for w in tw):
-                    hits.append(a)
+            hits = [a for a in artist_albums(pa["id"], tw) if all(any(t.startswith(w) for t in _words(atitle(a))) for w in tw)]
             if hits:
                 hits.sort(key=lambda a: ('"Unofficial Release"' in (a.get("formats") or ""), -(a["versions"] or 0)))
                 top = [album_card(a) for a in hits[:12]]
@@ -417,12 +590,8 @@ def collabs(pid):
                GROUP BY c2.person ORDER BY k DESC, na DESC LIMIT 5000""", pid)
 
 def api_stars(p):
-    import random
-    if POOLS.get("stars"):
-        return {"people": random.sample(POOLS["stars"], min(14, len(POOLS["stars"])))}
-    rows = q("""SELECT id, name, instrument FROM person WHERE n_albums >= 120 AND instrument <> '' ORDER BY random() LIMIT 40""")
-    out = [dict(r, name=clean(r["name"])) for r in rows if not re.search(r"orchestra|quartet|quintet|trio|band|ensemble|sextet|group|\bthe\b", r["name"], re.I)]
-    return {"people": out[:14]}
+    st = POOLS.get("stars") or []   # la primissima volta la lista si sta ancora preparando
+    return {"people": random.sample(st, min(14, len(st)))}
 
 def api_artist(p):
     pid = int(p["id"][0])
@@ -479,16 +648,16 @@ def api_label(p):
     return {"n": name, "albums": [album_card(a) for a in al]}
 
 def api_home(p):
-    import random
-    if POOLS.get("picks") and POOLS.get("stats"):
-        picks = [a for a in (one("SELECT * FROM album WHERE id=?", i) for i in random.sample(POOLS["picks"], min(12, len(POOLS["picks"])))) if a]
-        rare = q("SELECT * FROM rare ORDER BY random() LIMIT 3") if one("SELECT name FROM sqlite_master WHERE name='rare'") else []
-        return {"picks": [album_card(a) for a in picks], "labels": POOLS["labels"], "rare": rare, "stats": POOLS["stats"]}
-    picks = q("SELECT * FROM album WHERE cover IS NOT NULL AND versions>=8 AND comp=0 ORDER BY random() LIMIT 12") or q("SELECT * FROM album ORDER BY versions DESC LIMIT 12")
-    labels = q("SELECT label n, count(*) k FROM album WHERE label<>'' GROUP BY label ORDER BY k DESC LIMIT 12")
     rare = q("SELECT * FROM rare ORDER BY random() LIMIT 3") if one("SELECT name FROM sqlite_master WHERE name='rare'") else []
-    stats = one("SELECT (SELECT count(*) FROM album) albums, (SELECT count(*) FROM person) people")
-    return {"picks": [album_card(a) for a in picks], "labels": labels, "rare": rare, "stats": stats}
+    if POOLS.get("picks"):
+        c = random.sample(POOLS["picks"][:SHOWN], min(60, len(POOLS["picks"][:SHOWN])))
+        c.sort(key=lambda i: not os.path.exists(_img_path(i)))   # prima i dischi con la copertina gia' pronta
+        picks = [a for a in (one("SELECT * FROM album WHERE id=?", i) for i in c[:12]) if a]
+    else:   # primissimo avvio: qualche disco a caso, senza rileggere tutto il catalogo
+        n = (one("SELECT max(rowid) n FROM album") or {}).get("n") or 0
+        rows = [one("SELECT * FROM album WHERE rowid=?", random.randint(1, n)) for _ in range(150)] if n else []
+        picks = sorted((a for a in rows if a and a["cover"] and not a["comp"]), key=lambda a: -(a["versions"] or 0))[:12]
+    return {"picks": [album_card(a) for a in picks], "labels": POOLS.get("labels") or [], "rare": rare, "stats": POOLS.get("stats")}
 
 WCACHE = {}
 CACHE_DB = os.path.join(HERE, "cache.sqlite")
@@ -523,7 +692,7 @@ def commons(file, width=800):
     return "https://commons.wikimedia.org/wiki/Special:FilePath/%s?width=%d" % (urllib.parse.quote(file.replace(" ", "_")), width)
 
 
-import time, unicodedata
+import unicodedata
 def nkey(x):
     x = unicodedata.normalize("NFKD", x or "").encode("ascii", "ignore").decode().lower()
     x = re.sub(r"\(.*?\)|\[.*?\]", " ", x).replace("&", "and")
@@ -751,37 +920,24 @@ def img_want(ids, prio=1):
 def img_worker():
     while True:
         _, aid = IMGQ.get()
+        wait_quiet(60)
         try:
             cover_bytes(aid)
         except Exception:
             pass
-        time.sleep(0.4)
+        time.sleep(1)
 
+SHOWN = 800   # dischi tra cui sceglie la Home: cambiano a ogni avvio, cosi' le loro copertine fanno in tempo a essere pronte
 def prewarm():
-    """In sottofondo: copertine della Home, delle librerie degli utenti, poi dei dischi piu' diffusi."""
-    for _ in range(3):
+    """In sottofondo e con calma: copertine della Home, delle librerie degli utenti, poi dei dischi piu' diffusi."""
+    for _ in range(2):
         threading.Thread(target=img_worker, daemon=True).start()
     try:
-        img_want([a if isinstance(a, str) else a["id"] for a in POOLS.get("picks", [])], 0)
+        img_want(POOLS.get("picks", [])[:SHOWN], 0)
         img_want(social.saved_ids(), 1)
+        img_want(POOLS.get("top", []), 5)
     except Exception as e:
         print("Copertine in anticipo:", e, flush=True)
-
-def prewarm_top():
-    try:
-        import heapq
-        top = heapq.nlargest(12000, ((r["versions"] or 0, r["id"]) for r in iter_rows("SELECT id, versions FROM album WHERE cover IS NOT NULL AND versions>=25")))
-        img_want([i for _, i in top], 5)
-    except Exception as e:
-        print("Copertine in anticipo:", e, flush=True)
-
-def iter_rows(sql):
-    c = sqlite3.connect("file:%s?mode=ro" % DB, uri=True)
-    c.row_factory = sqlite3.Row
-    try:
-        yield from c.execute(sql)
-    finally:
-        c.close()
 
 # ---------------------------------------------------------------- siti ufficiali, social e profili (people.sqlite)
 PEOPLE_DB = os.path.join(HERE, "people_v1.sqlite")
@@ -790,26 +946,23 @@ def get_people():
     """Scarica da GitHub, una volta sola, i collegamenti degli artisti."""
     if os.path.exists(PEOPLE_DB):
         return
-    import gzip, shutil
-    try:
-        print("Scarico siti e social degli artisti...", flush=True)
-        tmp = PEOPLE_DB + ".gz"
-        with open(tmp, "wb") as o:
-            for k in range(20):
-                try:
-                    with urllib.request.urlopen(PEOPLE_URL + "%02d" % k, timeout=120) as r:
-                        shutil.copyfileobj(r, o, 1 << 20)
-                except urllib.error.HTTPError as e:
-                    if e.code == 404 and k:
-                        break
-                    raise
-        with gzip.open(tmp) as f, open(PEOPLE_DB + ".tmp", "wb") as o:
-            shutil.copyfileobj(f, o, 1 << 20)
-        os.remove(tmp)
-        os.replace(PEOPLE_DB + ".tmp", PEOPLE_DB)
-        print("Siti e social pronti.", flush=True)
-    except Exception as e:
-        print("Siti e social non scaricati (riprovo al prossimo avvio):", e, flush=True)
+    import gzip
+    print("Scarico siti e social degli artisti...", flush=True)
+    tmp = PEOPLE_DB + ".gz"
+    with open(tmp, "wb") as o:
+        for k in range(20):
+            try:
+                with urllib.request.urlopen(PEOPLE_URL + "%02d" % k, timeout=120) as r:
+                    shutil.copyfileobj(r, o, 1 << 20)
+            except urllib.error.HTTPError as e:
+                if e.code == 404 and k:
+                    break
+                raise
+    with gzip.open(tmp) as f, open(PEOPLE_DB + ".tmp", "wb") as o:
+        shutil.copyfileobj(f, o, 1 << 20)
+    os.remove(tmp)
+    os.replace(PEOPLE_DB + ".tmp", PEOPLE_DB)
+    print("Siti e social pronti.", flush=True)
 
 def pextra(pid):
     if not os.path.exists(PEOPLE_DB):
@@ -1104,14 +1257,7 @@ def api_tunes(p):
         for r in res:
             r["composers"] = J(r["composers"], [])
         return {"tunes": res}
-    ids = fts("ft", "norm", s, 40)
-    if ids is not None:
-        res = [r for r in (one("SELECT * FROM tune WHERE norm=?", i) for i in ids) if r]
-    else:
-        res = q("SELECT * FROM tune WHERE norm LIKE ? ORDER BY n DESC LIMIT 40", s + "%")
-    if ids is None and len(res) < 40:
-        have = {r["norm"] for r in res}
-        res += [r for r in q("SELECT * FROM tune WHERE norm LIKE ? AND n>=2 ORDER BY n DESC LIMIT 60", "% " + s + "%") if r["norm"] not in have][:40 - len(res)]
+    res = [r for r in (one("SELECT * FROM tune WHERE norm=?", i) for i in fts("ft", "norm", s, 40)) if r]
     for r in res:
         r["composers"] = J(r["composers"], [])
     return {"tunes": res}
@@ -1222,36 +1368,31 @@ MATCH_SQL = "CREATE TABLE %s(k INTEGER, aid TEXT, w INTEGER, y INTEGER, f TEXT%s
 
 def build_match():
     """Indice per importare librerie intere in pochi secondi. Si costruisce una volta, in sottofondo."""
-    try:
-        if os.path.exists(MATCH_DB) and os.path.getmtime(MATCH_DB) >= os.path.getmtime(DB):
-            return
-        tmp = MATCH_DB + ".tmp"
-        for x in (tmp, os.path.join(HERE, "match.sqlite"), os.path.join(HERE, "match2.sqlite")):   # gli indici delle versioni vecchie
-            if os.path.exists(x):
-                os.remove(x)
-        print("Preparo l'indice per le importazioni (qualche minuto, solo la prima volta)...", flush=True)
-        src = sqlite3.connect("file:%s?mode=ro" % DB, uri=True)
-        src.row_factory = sqlite3.Row
-        m = sqlite3.connect(tmp)
-        m.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; " + MATCH_SQL % ("raw", ")"))
-        buf = []
-        for r in src.execute("SELECT id, title, leaders, versions, formats, year FROM album"):
-            buf.extend(match_rows(dict(r)))
-            if len(buf) > 20000:
-                m.executemany("INSERT INTO raw VALUES(?,?,?,?,?)", buf)
-                buf.clear()
-                time.sleep(0.02)   # lascia respirare il sito
-        m.executemany("INSERT INTO raw VALUES(?,?,?,?,?)", buf)
-        m.executescript(MATCH_SQL % ("mt", ", PRIMARY KEY(k, aid)) WITHOUT ROWID") + "; INSERT OR IGNORE INTO mt SELECT * FROM raw ORDER BY k, aid; DROP TABLE raw;")
-        m.commit()
-        m.execute("VACUUM")
-        m.close()
-        src.close()
-        os.replace(tmp, MATCH_DB)
-        match_albums.cache_clear()
-        print("Indice per le importazioni pronto.", flush=True)
-    except Exception as e:
-        print("Indice per le importazioni non creato:", e, flush=True)
+    if is_fresh(MATCH_DB):
+        return
+    tmp = MATCH_DB + ".tmp"
+    for x in (tmp, os.path.join(HERE, "match.sqlite"), os.path.join(HERE, "match2.sqlite")):   # gli indici delle versioni vecchie
+        if os.path.exists(x):
+            os.remove(x)
+    print("Preparo l'indice per le importazioni (qualche minuto, solo la prima volta)...", flush=True)
+    src = sqlite3.connect("file:%s?mode=ro" % DB, uri=True)
+    src.row_factory = sqlite3.Row
+    m = sqlite3.connect(tmp)
+    m.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; " + MATCH_SQL % ("raw", ")"))
+    buf = []
+    for r in src.execute("SELECT id, title, leaders, versions, formats, year FROM album"):
+        buf.extend(match_rows(dict(r)))
+        if len(buf) > 20000:
+            m.executemany("INSERT INTO raw VALUES(?,?,?,?,?)", buf)
+            buf.clear()
+    m.executemany("INSERT INTO raw VALUES(?,?,?,?,?)", buf)
+    m.executescript(MATCH_SQL % ("mt", ", PRIMARY KEY(k, aid)) WITHOUT ROWID") + "; INSERT OR IGNORE INTO mt SELECT * FROM raw ORDER BY k, aid; DROP TABLE raw;")
+    m.commit()
+    m.execute("VACUUM")
+    m.close()
+    src.close()
+    os.replace(tmp, MATCH_DB)
+    print("Indice per le importazioni pronto.", flush=True)
 
 @lru_cache(maxsize=300)
 def match_albums(key):
@@ -1452,8 +1593,31 @@ POSTS = {"match": post_match, "same": post_same}
 ROUTES = {"search": api_search, "album": api_album, "artist": api_artist, "pair": api_pair, "label": api_label, "home": api_home, "wiki": api_wiki, "constellation": api_constellation, "suggest": api_suggest, "tunes": api_tunes, "tune": api_tune, "who": api_who, "stars": api_stars, "links": api_links, "cover": api_cover, "libmeta": api_libmeta, "match": api_match, "config": api_config, "site": api_site}
 
 class H(BaseHTTPRequestHandler):
+    timeout = 60   # una connessione aperta e muta non resta appesa per sempre
     def log_message(self, *a):
         pass
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError):   # chi aspettava ha chiuso la pagina
+            self.close_connection = True
+    def busy(self, name, fn, *a, limit=LIMIT):
+        """Esegue una richiesta: segna che il sito e' in uso, la interrompe se dura troppo, annota quelle lente."""
+        t = time.time()
+        local.until = t + limit
+        with _busylock:
+            BUSY["n"] += 1
+        try:
+            return fn(*a)
+        finally:
+            with _busylock:
+                BUSY["n"] -= 1
+                BUSY["t"] = time.time()
+            if time.time() - t > 3:
+                print("Lento: %s %.1f s" % (name, time.time() - t), flush=True)
+    def fail(self, e):
+        late = isinstance(e, Late) or isinstance(e, sqlite3.OperationalError) and re.search("interrupt|locked", str(e))
+        return self.send(503 if late else 500, json.dumps({"error": "busy" if late else str(e)}).encode(), "application/json")
     def send(self, code, body, ctype, extra=()):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -1519,9 +1683,10 @@ class H(BaseHTTPRequestHandler):
             body = {}
         if fn:
             try:
-                return self.send(200, json.dumps(fn(body if isinstance(body, dict) else {}), ensure_ascii=False).encode(), "application/json; charset=utf-8")
+                data = self.busy(u.path[5:], fn, body if isinstance(body, dict) else {}, limit=120)
             except Exception as e:
-                return self.send(500, json.dumps({"error": str(e)}).encode(), "application/json")
+                return self.fail(e)
+            return self.send(200, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
         return self.social(u.path[7:], "POST", {}, body if isinstance(body, dict) else {})
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
@@ -1530,26 +1695,29 @@ class H(BaseHTTPRequestHandler):
         if u.path.startswith("/api/"):
             f = ROUTES.get(u.path[5:])
             try:
-                data = f(urllib.parse.parse_qs(u.query)) if f else None
+                data = self.busy(u.path[5:], f, urllib.parse.parse_qs(u.query)) if f else None
             except Exception as e:
-                return self.send(500, json.dumps({"error": str(e)}).encode(), "application/json")
+                return self.fail(e)
             return self.send(200 if data is not None else 404, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
         if u.path.startswith("/img/"):
             b = cover_bytes(u.path[5:])
             return self.send(200 if b else 404, b or b"", "image/png" if b and b[:4] == b"\x89PNG" else "image/jpeg", [("Cache-Control", "public, max-age=2592000" if b else "public, max-age=3600"), ("X-Content-Type-Options", "nosniff")])
-        path = "index.html" if u.path in ("/", "") else u.path.lstrip("/")
-        full = os.path.join(HERE, os.path.basename(path))
-        if not os.path.isfile(full):
+        # solo i file dell'app: tutto il resto della cartella (account, email, catalogo) non si puo' scaricare
+        path = "index.html" if u.path == "/" else u.path[1:]
+        if path not in PUBLIC or not os.path.isfile(os.path.join(HERE, path)):
             return self.send(404, b"not found", "text/plain")
-        ctype = {".html": "text/html; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml", ".json": "application/json"}.get(os.path.splitext(full)[1], "application/octet-stream")
-        if os.path.basename(full) in ("mail.json", "spotify.json", "catalog.sqlite", "social.sqlite", "cache.sqlite") or full.endswith((".py", ".sqlite", ".log", ".sh")):
-            return self.send(404, b"not found", "text/plain")
-        with open(full, "rb") as fh:
-            self.send(200, fh.read(), ctype)
+        with open(os.path.join(HERE, path), "rb") as fh:
+            self.send(200, fh.read(), PUBLIC[path])
+
+PUBLIC = {"index.html": "text/html; charset=utf-8", "manifest.json": "application/json", "icon-180.png": "image/png", "icon-512.png": "image/png"}
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 256   # di base sono 5: con molte copertine insieme le altre richieste restavano fuori
+    daemon_threads = True
 
 def assemble():
     """Alla prima apertura ricompone catalog.sqlite dai pezzi compressi (catalog.part01.gz, ...)."""
-    import glob, gzip, shutil
+    import glob, gzip
     man = os.path.join(HERE, "catalog.parts.txt")
     if os.path.exists(man):
         parts = [os.path.join(HERE, x.strip()) for x in open(man) if x.strip()]
@@ -1624,6 +1792,10 @@ def apply_patches():
 
 _wlock = threading.Lock()
 def add_albums(people, albums):
+    with no_build():
+        return _add_albums(people, albums)
+
+def _add_albums(people, albums):
     """Inserisce (o sostituisce) dischi aggiunti a mano, tenendo aggiornato l'indice di ricerca."""
     with _wlock:
         c = sqlite3.connect(DB, timeout=60)
@@ -1633,19 +1805,21 @@ def add_albums(people, albums):
             todo = [a for a in albums if (c.execute("SELECT v FROM meta WHERE k=?", ("extra:" + a["id"],)).fetchone() or [None])[0] != rev(a)]
             if not todo:
                 return []
-            mfresh = os.path.exists(MATCH_DB) and os.path.getmtime(MATCH_DB) >= os.path.getmtime(DB)
-            fresh = os.path.exists(SEARCH_DB) and os.path.getmtime(SEARCH_DB) >= os.path.getmtime(DB)
+            mfresh, pfresh = is_fresh(MATCH_DB), is_fresh(POOLS_F)
+            fresh = is_fresh(SEARCH_DB)
             dumps = lambda v: json.dumps(v, ensure_ascii=False)
-            newp, newa, tunes = [], [], []
+            newp, tunes, old, was = [], [], {}, {}
             for p in people:
                 if not c.execute("SELECT 1 FROM person WHERE id=?", (p["id"],)).fetchone():
                     c.execute("INSERT INTO person(id,name,instrument,n_albums) VALUES(?,?,?,0)", (p["id"], p["name"], p["instrument"]))
                     newp.append(p["id"])
             for a in todo:
                 aid = a["id"]
-                again = c.execute("SELECT 1 FROM album WHERE id=?", (aid,)).fetchone()
+                again = c.execute("SELECT title FROM album WHERE id=?", (aid,)).fetchone()
                 if again:   # versione corretta dello stesso disco
-                    for (i,) in c.execute("SELECT DISTINCT person FROM credit WHERE album=? AND kind IN ('leader','musician')", (aid,)).fetchall():
+                    old[aid] = again[0] or ""
+                    was[aid] = [i for (i,) in c.execute("SELECT DISTINCT person FROM credit WHERE album=? AND kind IN ('leader','musician')", (aid,))]
+                    for i in was[aid]:
                         c.execute("UPDATE person SET n_albums=max(coalesce(n_albums,0)-1,0) WHERE id=?", (i,))
                     for (nm,) in c.execute("SELECT norm FROM track WHERE album=?", (aid,)).fetchall():
                         c.execute("UPDATE tune SET n=max(n-1,0) WHERE norm=?", (nm,))
@@ -1655,8 +1829,6 @@ def add_albums(people, albums):
                     for t in ("credit", "track"):
                         c.execute("DELETE FROM %s WHERE album=?" % t, (aid,))
                     c.execute("DELETE FROM album WHERE id=?", (aid,))
-                else:
-                    newa.append(a)
                 L = [{"id": i, "n": c.execute("SELECT name FROM person WHERE id=?", (i,)).fetchone()[0]} for i in a["leaders"]]
                 row = dict(id=aid, title=a["title"], year=a["year"], released=a["released"], leaders=dumps(L), label=a["label"], catno=a["catno"], label_id=a["label_id"],
                            styles=dumps(a["styles"]), formats=dumps(a["formats"]), versions=1, studios=dumps(a["studios"]), recorded="[]", notes=a["notes"], covers="[]", sessions="[]", comp=0)
@@ -1678,20 +1850,40 @@ def add_albums(people, albums):
                         c.execute("UPDATE tune SET n=n+1 WHERE norm=?", (nm,))
                     elif nm:
                         c.execute("INSERT INTO tune VALUES(?,?,?,1,?)", (nm, t, dumps(comps), a["year"]))
-                        tunes.append((t, nm, 1))
+                        tunes.append((t, nm))
                 c.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("extra:" + aid, rev(a)))
             c.commit()
-            pp = [c.execute("SELECT name,id,n_albums FROM person WHERE id=?", (i,)).fetchone() for i in newp]
+            who = {i for a in todo for i in [m[0] for m in a["musicians"]] + a["leaders"] + was.get(a["id"], [])} | set(newp)
+            pp = [c.execute("SELECT name,id,n_albums,instrument FROM person WHERE id=?", (i,)).fetchone() for i in who]
         finally:
             c.close()
         if fresh:   # indice di ricerca aggiornato al volo, senza rifarlo da capo
             s = sqlite3.connect(SEARCH_DB, timeout=60)
-            s.executemany("INSERT INTO fa(title,aid,rk) VALUES(?,?,?)", [(a["title"], a["id"], 1) for a in newa])
-            s.executemany("INSERT INTO fp(name,pid,rk) VALUES(?,?,?)", pp)
-            s.executemany("INSERT INTO ft(title,norm,rk) VALUES(?,?,?)", tunes)
+            for a in todo:
+                rid = None
+                if a["id"] in old:   # disco corretto: stessa riga, titolo e musicisti aggiornati
+                    qs = fts_query(old[a["id"]])
+                    rid = next((r[0] for r in s.execute("SELECT rowid, aid FROM fa WHERE fa MATCH ?", (qs,)) if r[1] == a["id"]), None) if qs else None
+                if rid:
+                    s.execute("UPDATE fa SET title=?, y=? WHERE rowid=?", (a["title"], a["year"], rid))
+                    s.executemany("DELETE FROM pc WHERE person=? AND rid=?", [(i, rid) for i in was[a["id"]]])
+                else:
+                    rid = s.execute("INSERT INTO fa(title,aid,y) VALUES(?,?,?)", (a["title"], a["id"], a["year"])).lastrowid
+                s.executemany("INSERT OR IGNORE INTO pc VALUES(?,?,0,?)", [(i, rid, a["year"]) for i in {m[0] for m in a["musicians"]} | set(a["leaders"])])
+            for nm, i, n, ins_ in filter(None, pp):   # numero di dischi e anni di chi ci suona
+                y = s.execute("SELECT min(y), max(y) FROM pc WHERE person=?", (i,)).fetchone()
+                qs = fts_query(nm)
+                row = next((r[0] for r in s.execute("SELECT rowid, pid FROM fp WHERE fp MATCH ?", (qs,)) if r[1] == i), None) if qs else None
+                if row:
+                    s.execute("UPDATE fp SET n=?, y0=?, y1=? WHERE rowid=?", (n, *y, row))
+                elif i in newp:
+                    s.execute("INSERT INTO fp(name,pid,n,inst,y0,y1) VALUES(?,?,?,?,?,?)", (nm, i, n, ins_, *y))
+            s.executemany("INSERT INTO ft(title,norm) VALUES(?,?)", tunes)
             s.commit()
             s.close()
             os.utime(SEARCH_DB)
+        if pfresh:
+            os.utime(POOLS_F)
         if mfresh:
             m = sqlite3.connect(MATCH_DB, timeout=60)
             for a in todo:
@@ -1737,7 +1929,7 @@ def instr(txt):
 def resolve_person(name, cat):
     """La persona giusta tra gli omonimi: stesso nome e stesso strumento (o famiglia). None = persona nuova."""
     ids = fts("fp", "pid", name, 80)
-    rows = [one("SELECT id,name,instrument,n_albums FROM person WHERE id=?", i) for i in ids] if ids is not None else q("SELECT id,name,instrument,n_albums FROM person WHERE name=?", name)
+    rows = [one("SELECT id,name,instrument,n_albums FROM person WHERE id=?", i) for i in ids]
     k = _words(name)
     rows = [r for r in rows if r and _words(clean(r["name"])) == k]
     rows.sort(key=lambda r: -(r["n_albums"] or 0))
@@ -1812,13 +2004,16 @@ def exists_disc(d):
 social.BUILD, social.APPROVE, social.EXISTS = build_disc, approve_disc, exists_disc
 
 if __name__ == "__main__":
+    if "--indici" in sys.argv:
+        build_main()
     if not assemble() and not os.path.exists(DB):
         sys.exit("Manca catalog.sqlite nella stessa cartella di server.py")
     try:
         apply_extra()
     except Exception as e:
         print("Dischi aggiunti a mano non caricati:", e, flush=True)
+    load_pools()
     threading.Thread(target=warmup, daemon=True).start()
     print("Discopedia: apri http://localhost:%d  (Ctrl+C per fermare)" % PORT)
     threading.Timer(1.0, lambda: webbrowser.open("http://localhost:%d" % PORT)).start()
-    ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
+    Server(("127.0.0.1", PORT), H).serve_forever()

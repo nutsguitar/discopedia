@@ -79,18 +79,25 @@ class Err(Exception):
         super().__init__(code)
         self.code, self.status = code, status
 
+_ready, _readylock = [], threading.Lock()
+def _setup(c):
+    c.executescript(SCHEMA)
+    have = {r[1] for r in c.execute("PRAGMA table_info(user)")}
+    for col in ("ig", "fb", "web"):
+        if col not in have:
+            c.execute("ALTER TABLE user ADD COLUMN %s TEXT" % col)
+    c.execute("UPDATE user SET inst='' WHERE inst IS NOT NULL AND inst<>''")  # campo strumento tolto
+    c.commit()
+
 def c():
     if not hasattr(_local, "c"):
         _local.c = sqlite3.connect(SDB, check_same_thread=False, timeout=15)
         _local.c.row_factory = sqlite3.Row
         _local.c.execute("PRAGMA journal_mode=WAL")
-        _local.c.executescript(SCHEMA)
-        have = {r[1] for r in _local.c.execute("PRAGMA table_info(user)")}
-        for col in ("ig", "fb", "web"):
-            if col not in have:
-                _local.c.execute("ALTER TABLE user ADD COLUMN %s TEXT" % col)
-        _local.c.execute("UPDATE user SET inst='' WHERE inst IS NOT NULL AND inst<>''")  # campo strumento tolto
-        _local.c.commit()
+        with _readylock:   # diverso da _lock: run() lo tiene gia' quando arriva qui
+            if not _ready:   # una volta sola per avvio: prima si rifaceva (scrivendo) a ogni richiesta
+                _setup(_local.c)
+                _ready.append(1)
     return _local.c
 
 def q(sql, *a):
