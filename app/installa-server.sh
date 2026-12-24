@@ -28,10 +28,12 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 UNIT
-sudo tee /etc/caddy/Caddyfile >/dev/null <<'CADDY'
+sudo tee /etc/caddy/Caddyfile.nuovo >/dev/null <<'CADDY'
 discopedia.duckdns.org {
 	encode gzip
-	reverse_proxy 127.0.0.1:8000
+	reverse_proxy 127.0.0.1:8000 {
+		lb_try_duration 20s
+	}
 }
 :80 {
 	redir https://discopedia.duckdns.org{uri}
@@ -39,8 +41,13 @@ discopedia.duckdns.org {
 CADDY
 sudo systemctl daemon-reload
 sudo systemctl enable --now discopedia >/dev/null 2>&1
+# la porta d'ingresso si tocca solo se e' cambiata: durante il riavvio dell'app fa aspettare chi apre il sito invece di dare errore
+if ! sudo cmp -s /etc/caddy/Caddyfile.nuovo /etc/caddy/Caddyfile; then
+  sudo mv /etc/caddy/Caddyfile.nuovo /etc/caddy/Caddyfile
+  sudo systemctl reload caddy || sudo systemctl restart caddy
+fi
+sudo systemctl is-active -q caddy || sudo systemctl restart caddy
 sudo systemctl restart discopedia
-sudo systemctl restart caddy
 # catalogo completo (tutta la musica): solo se manca ancora
 if [ -f /opt/discopedia/apply_catalog.py ] && ! pgrep -f apply_catalog.py >/dev/null; then
   if ! python3 -c "import sqlite3,sys; sys.exit(0 if sqlite3.connect('file:/opt/discopedia/catalog.sqlite?mode=ro',uri=True).execute(\"SELECT 1 FROM meta WHERE k='allmusic_v1'\").fetchone() else 1)" 2>/dev/null; then
