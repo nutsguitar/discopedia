@@ -8,6 +8,7 @@ import html
 import queue
 import hashlib
 from recdates import recordings
+import matching
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "catalog.sqlite")
@@ -1196,37 +1197,28 @@ def api_libmeta(p):
             out[a["id"]] = {"s": J(a["styles"], [])[:3], "st": J(a["studios"], [])[:3], "a": [x["n"] for x in leaders_of(a["leaders"])][:2], "y": a["year"], "t": atitle(a), "ry": 1 if a.get("ed") else 0}
     return out
 
-_TJUNK = re.compile(r"\s*[\(\[][^\)\]]*(remaster|deluxe|edition|expanded|anniversary|version|mono|stereo|bonus|reissue|live)[^\)\]]*[\)\]]|\s+-\s+.*(remaster|deluxe|edition|version|anniversary).*$", re.I)
-def person_by_name(name):
-    pa = person_named(_words(name))
-    if pa:
-        return pa
-    r = one("SELECT id, name FROM person WHERE name=? COLLATE NOCASE ORDER BY n_albums DESC LIMIT 1", name.strip())
-    if not r:
-        r = one("SELECT id, name FROM person WHERE name=? COLLATE NOCASE ORDER BY n_albums DESC LIMIT 1", "The " + name.strip())
-    return {"id": r["id"], "n": clean(r["name"])} if r else None
+# ---------------------------------------------------------------- importazione di librerie intere
+MATCH_DB = os.path.join(HERE, "match2.sqlite")   # nome nuovo = indice rifatto da capo
 
-MATCH_DB = os.path.join(HERE, "match.sqlite")
-_GRP = re.compile(r"\s+(trio|quartet|quintet|sextet|septet|octet|orchestra|big band|band|group|ensemble)$", re.I)
-def mkey(artist, title):
-    """Impronta 'artista + titolo' (numero a 63 bit): un disco si trova con una sola lettura."""
-    f = lambda x: re.sub(r"^the(?=.)", "", "".join(re.findall(r"\w+", unicodedata.normalize("NFKD", (x or "").lower()).replace("&", "and"))).replace("_", ""))
-    f2 = lambda x: "".join(ch for ch in f(x) if not unicodedata.combining(ch))
-    x, y = f2(artist), f2(title)
-    return int.from_bytes(hashlib.blake2b((x + "|" + y).encode(), digest_size=8).digest(), "big") >> 1 if x and y else None
-
-def match_rows(a):
-    """Righe dell'indice per un disco: (impronta, punteggio, id), una per ogni leader."""
+def match_rows(a, memo={}):
+    """Righe dell'indice per un disco: una per ogni nome con cui il leader puo' essere scritto."""
     fm = a["formats"] or ""
-    v = min(a["versions"] or 0, 99999)
-    sc = v + (0 if '"Unofficial Release"' in fm else 200000) + (0 if is_single(a) else 100000)
+    w = min(a["versions"] or 0, 99999) + (0 if '"Unofficial Release"' in fm else 200000) + (0 if is_single(a) else 100000)
     names = {clean(l["n"]) for l in leaders_of(a["leaders"])} | {clean(l.get("n")) for l in J(a["leaders"], [])}
-    for nm in names:
-        for n in {nm, _GRP.sub("", nm)}:
-            for t in {atitle(a), _TJUNK.sub("", atitle(a))}:
-                k = mkey(n, t)
-                if k is not None:
-                    yield k, sc, a["id"]
+    keys = set()
+    for n in names:
+        if n not in memo:
+            if len(memo) > 200000:
+                memo.clear()
+            memo[n] = [matching.akey(k) for k in matching.artist_keys(n)]
+        keys.update(memo[n])
+    if not keys:
+        return []
+    full, light, segs = matching.forms(atitle(a))
+    f = "\t".join((full, "" if light == full else light, "" if segs == (light,) else "|".join(segs)))
+    return [(k, a["id"], w, a["year"], f) for k in keys] if full else []
+
+MATCH_SQL = "CREATE TABLE %s(k INTEGER, aid TEXT, w INTEGER, y INTEGER, f TEXT%s"
 
 def build_match():
     """Indice per importare librerie intere in pochi secondi. Si costruisce una volta, in sottofondo."""
@@ -1234,104 +1226,89 @@ def build_match():
         if os.path.exists(MATCH_DB) and os.path.getmtime(MATCH_DB) >= os.path.getmtime(DB):
             return
         tmp = MATCH_DB + ".tmp"
-        if os.path.exists(tmp):
-            os.remove(tmp)
+        for x in (tmp, os.path.join(HERE, "match.sqlite")):   # il secondo e' l'indice della versione vecchia
+            if os.path.exists(x):
+                os.remove(x)
         print("Preparo l'indice per le importazioni (qualche minuto, solo la prima volta)...", flush=True)
         src = sqlite3.connect("file:%s?mode=ro" % DB, uri=True)
         src.row_factory = sqlite3.Row
         m = sqlite3.connect(tmp)
-        m.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; CREATE TABLE raw(k INTEGER, sc INTEGER, aid TEXT);")
+        m.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; " + MATCH_SQL % ("raw", ")"))
         buf = []
-        for r in src.execute("SELECT id, title, leaders, versions, formats FROM album"):
+        for r in src.execute("SELECT id, title, leaders, versions, formats, year FROM album"):
             buf.extend(match_rows(dict(r)))
             if len(buf) > 20000:
-                m.executemany("INSERT INTO raw VALUES(?,?,?)", buf)
+                m.executemany("INSERT INTO raw VALUES(?,?,?,?,?)", buf)
                 buf.clear()
                 time.sleep(0.02)   # lascia respirare il sito
-        m.executemany("INSERT INTO raw VALUES(?,?,?)", buf)
-        m.executescript("CREATE TABLE mt(k INTEGER PRIMARY KEY, sc INTEGER, aid TEXT); INSERT INTO mt SELECT k, max(sc), aid FROM raw GROUP BY k; DROP TABLE raw;")
+        m.executemany("INSERT INTO raw VALUES(?,?,?,?,?)", buf)
+        m.executescript(MATCH_SQL % ("mt", ", PRIMARY KEY(k, aid)) WITHOUT ROWID") + "; INSERT OR IGNORE INTO mt SELECT * FROM raw ORDER BY k, aid; DROP TABLE raw;")
         m.commit()
         m.execute("VACUUM")
         m.close()
         src.close()
         os.replace(tmp, MATCH_DB)
+        match_albums.cache_clear()
         print("Indice per le importazioni pronto.", flush=True)
     except Exception as e:
         print("Indice per le importazioni non creato:", e, flush=True)
 
-def match_fast(artist, title):
-    """(disco o None, indice disponibile?)"""
-    if not os.path.exists(MATCH_DB):
-        return None, False
-    if not hasattr(local, "m"):
-        local.m = sqlite3.connect("file:%s?mode=ro" % MATCH_DB, uri=True, check_same_thread=False)
-    art, best = (artist or "").strip(), None
-    for n in dict.fromkeys((art, _GRP.sub("", art), art.split(",")[0], art.split(" & ")[0], re.split(r" (?:and|&) (?:his|her|the) ", art, flags=re.I)[0])):
-        for t in dict.fromkeys(((title or "").strip(), _TJUNK.sub("", title or "").strip())):
-            k = mkey(n, t)
-            r = local.m.execute("SELECT sc, aid FROM mt WHERE k=?", (k,)).fetchone() if k is not None else None
-            if r and (not best or r[0] > best[0]):
-                best = r
-        if best:
-            break
-    a = one("SELECT * FROM album WHERE id=?", best[1]) if best else None
-    return (album_card(a) if a else None), True
+@lru_cache(maxsize=300)
+def match_albums(key):
+    """Tutti i dischi di un artista, con i titoli gia' in forma confrontabile."""
+    c = sqlite3.connect("file:%s?mode=ro" % MATCH_DB, uri=True)
+    try:
+        out = []
+        for aid, w, y, f in c.execute("SELECT aid, w, y, f FROM mt WHERE k=?", (matching.akey(key),)):
+            full, light, segs = f.split("\t")
+            light = light or full
+            out.append((aid, w, (full, light, tuple(segs.split("|")) if segs else (light,)), y))
+        return out
+    finally:
+        c.close()
 
-def match_near(artist, title):
-    """Titoli scritti in modo un po' diverso: parte dal titolo e controlla l'artista tra pochi candidati."""
-    t = _TJUNK.sub("", title or "").strip()
-    tw, art = _words(t), mkey((artist or "").split(",")[0].split(" & ")[0], "x")
-    if not tw or art is None:
+def match_played(artists, title):
+    """Il titolo c'e' ma l'artista non e' tra i leader: vale solo se ci suona."""
+    names = matching.artist_names(artists)
+    who = frozenset(w for n in names for w in n)
+    q_ = matching.reduce(matching.forms(title), names)
+    ws = [w for w in q_[1].split() if w not in matching.LINK and not w.isdigit()]
+    if len([w for w in ws if w not in matching.WEAK and w not in who]) < 2:
         return None
-    ids = fts("fa", "aid", " ".join(tw[:8]), 60)
-    best = None
-    for i in ids or []:
+    keys = {k for a in artists for k in matching.artist_keys(a)}
+    top = None
+    for i in fts("fa", "aid", " ".join(ws), 40) or []:
         a = one("SELECT * FROM album WHERE id=?", i)
-        aw = _words(atitle(a)) if a else []
-        if not a or len(aw) > len(tw) + 3:
+        if not a or matching.score(q_, matching.reduce(matching.forms(atitle(a)), names), who) < 3:
             continue
-        names = [clean(l["n"]) for l in leaders_of(a["leaders"])]
-        if not any(art in (mkey(n, "x"), mkey(_GRP.sub("", n), "x")) for n in names):
-            continue
-        sc = (aw == tw, '"Unofficial Release"' not in (a["formats"] or ""), not is_single(a), a["versions"] or 0)
-        if not best or sc > best[0]:
-            best = (sc, a)
-    return album_card(best[1]) if best else None
+        if any(keys & set(matching.artist_keys(r["name"])) for r in q("SELECT DISTINCT p.name FROM credit c JOIN person p ON p.id=c.person WHERE c.album=? AND c.kind IN ('leader','musician')", i)):
+            if not top or (a["versions"] or 0) > (top["versions"] or 0):
+                top = a
+    return top
 
-def match_one(artist, title):
-    hit, ready = match_fast(artist, title)
-    if hit:
-        return hit
-    if ready:
-        return match_near(artist, title)
-    return match_near(artist, title) or match_slow(artist, title)
-
-def match_slow(artist, title):
-    title = _TJUNK.sub("", title or "").strip()
-    pa = person_by_name((artist or "").split(",")[0].split(" & ")[0])
-    tw = _words(title)
-    if not pa or not tw:
+def match_one(artist, title, year=0):
+    """Il disco del catalogo, o None. near=1: si somiglia ma e' meglio che l'utente controlli."""
+    artists = [x.strip() for x in (artist or "").split("\x1f") if x.strip()][:12]
+    if not artists or not (title or "").strip():
         return None
-    best = None
-    for a in q("""SELECT DISTINCT a.* FROM credit c JOIN album a ON a.id=c.album
-                  WHERE c.person=? AND c.kind IN ('leader','musician') ORDER BY a.versions DESC LIMIT 3000""", pa["id"]):
-        aw = _words(atitle(a))
-        if aw == tw:
-            sc = 3
-        elif all(any(x.startswith(w) for x in aw) for w in tw) and len(aw) <= len(tw) + 3:
-            sc = 2
-        else:
-            continue
-        sc -= 1.5 if '"Unofficial Release"' in (a.get("formats") or "") else 0
-        key = (sc, a["versions"] or 0)
-        if not best or key > best[0]:
-            best = (key, a)
-    return album_card(best[1]) if best else None
+    aid, s = matching.best(artists, title[:300], match_albums, year)
+    a = one("SELECT * FROM album WHERE id=?", aid) if aid else None
+    if not a:
+        a, s = match_played(artists, title[:300]), 2
+    if not a:
+        return None
+    c = album_card(a)
+    if s < 3:
+        c["near"] = 1
+    return c
 
 def api_match(p):
-    """Abbina dischi importati (Spotify, Apple Music, file) al catalogo. items = 'artista\talbum' per riga."""
+    """Abbina dischi importati (Spotify, Apple Music, file) al catalogo. items = 'artista\talbum\tanno' per riga;
+    piu' artisti sono separati dal carattere 0x1f."""
+    if not os.path.exists(MATCH_DB):
+        return {"wait": 1}
     rows = [r.split("\t") for r in (p.get("items") or [""])[0].split("\n") if "\t" in r][:80]
-    return {"res": [match_one(r[0], r[1]) for r in rows]}
+    return {"res": [match_one(r[0], r[1], int(r[2]) if len(r) > 2 and r[2].isdigit() else 0) for r in rows]}
 
 ROUTES = {"search": api_search, "album": api_album, "artist": api_artist, "pair": api_pair, "label": api_label, "home": api_home, "wiki": api_wiki, "constellation": api_constellation, "suggest": api_suggest, "tunes": api_tunes, "tune": api_tune, "who": api_who, "stars": api_stars, "links": api_links, "cover": api_cover, "libmeta": api_libmeta, "match": api_match, "config": api_config, "site": api_site}
 
@@ -1573,11 +1550,13 @@ def add_albums(people, albums):
         if mfresh:
             m = sqlite3.connect(MATCH_DB, timeout=60)
             for a in todo:
-                r = one("SELECT id, title, leaders, versions, formats FROM album WHERE id=?", a["id"])
-                m.executemany("INSERT INTO mt VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET sc=excluded.sc, aid=excluded.aid WHERE excluded.sc>mt.sc", list(match_rows(r)))
+                r = one("SELECT id, title, leaders, versions, formats, year FROM album WHERE id=?", a["id"])
+                m.execute("DELETE FROM mt WHERE aid=?", (a["id"],))
+                m.executemany("INSERT OR REPLACE INTO mt VALUES(?,?,?,?,?)", match_rows(r))
             m.commit()
             m.close()
             os.utime(MATCH_DB)
+            match_albums.cache_clear()
         _person_named.cache_clear()
         return [a["title"] for a in todo]
 
