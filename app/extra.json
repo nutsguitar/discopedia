@@ -4,6 +4,86 @@
    "id": 900000001,
    "name": "Pietro Mirabassi",
    "instrument": "ts"
+  },
+  {
+   "id": 890000001,
+   "name": "Dāvids Eglītis",
+   "instrument": "dr"
+  },
+  {
+   "id": 890000002,
+   "name": "Arjun Ramdas",
+   "instrument": "b"
+  },
+  {
+   "id": 890000003,
+   "name": "Elias Lapia",
+   "instrument": "as"
+  },
+  {
+   "id": 890000004,
+   "name": "Luca Gallo",
+   "instrument": "dr"
+  },
+  {
+   "id": 890000005,
+   "name": "Zoë de Priester",
+   "instrument": "vo"
+  },
+  {
+   "id": 890000006,
+   "name": "Lee Sang-geun",
+   "instrument": "b"
+  },
+  {
+   "id": 890000007,
+   "name": "Dimitris Koutantos",
+   "instrument": "dr"
+  },
+  {
+   "id": 890000008,
+   "name": "Kristians Kalva",
+   "instrument": "tp"
+  },
+  {
+   "id": 890000009,
+   "name": "Gerard Piera",
+   "instrument": "tb"
+  },
+  {
+   "id": 890000010,
+   "name": "Tomás Boto",
+   "instrument": "as"
+  },
+  {
+   "id": 890000011,
+   "name": "Kim Dong-gi",
+   "instrument": "ts"
+  },
+  {
+   "id": 890000012,
+   "name": "Jose Cervera",
+   "instrument": "bs"
+  },
+  {
+   "id": 890000013,
+   "name": "Kim Ji-eun",
+   "instrument": "vn"
+  },
+  {
+   "id": 890000014,
+   "name": "Milda Mačiulaitytė",
+   "instrument": "vo"
+  },
+  {
+   "id": 890000015,
+   "name": "Kaan Yazici",
+   "instrument": ""
+  },
+  {
+   "id": 890000016,
+   "name": "Valters Vagotiņš-Vagulis",
+   "instrument": ""
   }
  ],
  "albums": [
@@ -244,6 +324,532 @@
      "Mixed By"
     ]
    ]
+  },
+  {
+   "id": "x3",
+   "title": "Reflections Of Becoming",
+   "year": 2026,
+   "released": "2026-05-01",
+   "leaders": [
+    890000001
+   ],
+   "label": "ZenneZ Records",
+   "label_id": 526978,
+   "catno": "",
+   "styles": [
+    "Contemporary Jazz"
+   ],
+   "formats": [
+    {
+     "n": "File",
+     "q": "1",
+     "d": [
+      "Album"
+     ]
+    }
+   ],
+   "studios": [
+    "Amare, Royal Conservatory of The Hague"
+   ],
+   "notes": "Recorded at Amare, Royal Conservatory of The Hague, 24th of October 2024.\nMixed by Luuk van Leeuwen. Mastered by Alessandro Mazzieri. Produced by Dāvids Eglītis.\nSource: davidseglitis.bandcamp.com",
+   "musicians": [
+    [
+     890000001,
+     "Drums",
+     "dr",
+     ""
+    ],
+    [
+     7652895,
+     "Saxophone",
+     "ts",
+     ""
+    ],
+    [
+     7652895,
+     "Bass Clarinet",
+     "cl",
+     ""
+    ],
+    [
+     7352215,
+     "Electric Guitar",
+     "gt",
+     ""
+    ],
+    [
+     8445858,
+     "Piano",
+     "pn",
+     ""
+    ],
+    [
+     890000002,
+     "Double Bass",
+     "b",
+     ""
+    ]
+   ],
+   "tracks": [
+    [
+     "Premonition",
+     "3:53",
+     [
+      "Dāvids Eglītis"
+     ]
+    ],
+    [
+     "Start Over",
+     "6:43",
+     [
+      "Dāvids Eglītis"
+     ]
+    ],
+    [
+     "Mean It",
+     "8:42",
+     [
+      "Dāvids Eglītis"
+     ]
+    ],
+    [
+     "Part 1. Envisions",
+     "4:54",
+     [
+      "Dāvids Eglītis"
+     ]
+    ],
+    [
+     "Part 2. Look How Far You've Come",
+     "8:04",
+     [
+      "Dāvids Eglītis"
+     ]
+    ],
+    [
+     "Part 3. Hope And Doubt",
+     "3:35",
+     [
+      "Dāvids Eglītis"
+     ]
+    ],
+    [
+     "Part 4. Prayer",
+     "7:46",
+     [
+      "Dāvids Eglītis"
+     ]
+    ]
+   ],
+   "rev": 1,
+   "staff": [
+    [
+     890000001,
+     "producer",
+     "Producer"
+    ],
+    [
+     12759458,
+     "engineer",
+     "Recorded By, Mixed By"
+    ],
+    [
+     890000016,
+     "engineer",
+     "Recorded By"
+    ],
+    [
+     6842525,
+     "engineer",
+     "Mastered By"
+    ]
+   ]
+  },
+  {
+   "id": "x4",
+   "title": "Tough Future",
+   "year": 2023,
+   "released": "2023-02-02",
+   "leaders": [
+    890000003
+   ],
+   "label": "Emme Record Label",
+   "label_id": null,
+   "catno": "",
+   "styles": [
+    "Contemporary Jazz"
+   ],
+   "formats": [
+    {
+     "n": "File",
+     "q": "1",
+     "d": [
+      "Album"
+     ]
+    }
+   ],
+   "studios": [],
+   "notes": "Source: emmerecordlabel.it",
+   "musicians": [
+    [
+     890000003,
+     "Alto Saxophone",
+     "as",
+     ""
+    ],
+    [
+     7352215,
+     "Electric Guitar",
+     "gt",
+     ""
+    ],
+    [
+     11523197,
+     "Double Bass",
+     "b",
+     ""
+    ],
+    [
+     890000004,
+     "Drums",
+     "dr",
+     ""
+    ]
+   ],
+   "tracks": [
+    [
+     "Newton 1",
+     "6:38",
+     []
+    ],
+    [
+     "SP",
+     "5:46",
+     []
+    ],
+    [
+     "Human Misery",
+     "8:52",
+     []
+    ],
+    [
+     "Black Screen Life Codes",
+     "5:00",
+     []
+    ],
+    [
+     "September Night",
+     "6:23",
+     []
+    ],
+    [
+     "Smart-Ass",
+     "6:32",
+     []
+    ],
+    [
+     "Newton 2",
+     "6:44",
+     []
+    ],
+    [
+     "La Danza Dell'Orso",
+     "5:16",
+     []
+    ],
+    [
+     "No Hang",
+     "6:22",
+     []
+    ]
+   ],
+   "rev": 1,
+   "staff": []
+  },
+  {
+   "id": "x5",
+   "title": "Can You Hear Me?",
+   "year": 2026,
+   "released": "2026-02-13",
+   "leaders": [
+    890000005
+   ],
+   "label": "ZenneZ Records",
+   "label_id": 526978,
+   "catno": "",
+   "styles": [
+    "Vocal"
+   ],
+   "formats": [
+    {
+     "n": "File",
+     "q": "1",
+     "d": [
+      "Album"
+     ]
+    }
+   ],
+   "studios": [
+    "Studio Mono, Amsterdam"
+   ],
+   "notes": "Recorded at Studio Mono, Amsterdam. Mixed by Brian Seeger, New Orleans.\nSource: highresaudio.com",
+   "partial": true,
+   "musicians": [
+    [
+     890000005,
+     "Vocals",
+     "vo",
+     ""
+    ],
+    [
+     7352215,
+     "Guitar",
+     "gt",
+     ""
+    ],
+    [
+     1394317,
+     "Double Bass",
+     "b",
+     ""
+    ]
+   ],
+   "tracks": [
+    [
+     "By Myself",
+     "3:13",
+     []
+    ],
+    [
+     "Restless",
+     "4:25",
+     []
+    ],
+    [
+     "Papa Can You Hear Me?",
+     "4:50",
+     []
+    ],
+    [
+     "Come Rain Or Come Shine",
+     "3:40",
+     []
+    ],
+    [
+     "'Miss' Butterfly (The Verse)",
+     "2:21",
+     []
+    ],
+    [
+     "Poor Butterfly (The Tune)",
+     "2:49",
+     []
+    ],
+    [
+     "Laugh Clown Laugh",
+     "5:28",
+     []
+    ],
+    [
+     "Born To Be Blue",
+     "4:52",
+     []
+    ],
+    [
+     "Would I Love You",
+     "3:28",
+     []
+    ],
+    [
+     "That Old Devil Called Love",
+     "5:04",
+     []
+    ],
+    [
+     "Papa Can You Hear Me? (Single Edit)",
+     "3:35",
+     []
+    ]
+   ],
+   "rev": 1,
+   "staff": [
+    [
+     3051982,
+     "engineer",
+     "Mixed By"
+    ]
+   ]
+  },
+  {
+   "id": "x6",
+   "title": "New Home",
+   "year": 2021,
+   "released": "2021-05-10",
+   "leaders": [
+    890000006
+   ],
+   "label": "AJŏC",
+   "label_id": null,
+   "catno": "",
+   "styles": [
+    "Contemporary Jazz"
+   ],
+   "formats": [
+    {
+     "n": "File",
+     "q": "1",
+     "d": [
+      "Album"
+     ]
+    }
+   ],
+   "studios": [],
+   "notes": "Source: poclanos.com",
+   "musicians": [
+    [
+     890000006,
+     "Double Bass",
+     "b",
+     ""
+    ],
+    [
+     890000006,
+     "Viola, Bass, Vocals",
+     "b",
+     "3"
+    ],
+    [
+     7352215,
+     "Guitar",
+     "gt",
+     "1, 2, 4, 5, 7"
+    ],
+    [
+     12088639,
+     "Piano",
+     "pn",
+     ""
+    ],
+    [
+     890000007,
+     "Drums",
+     "dr",
+     ""
+    ],
+    [
+     890000008,
+     "Trumpet",
+     "tp",
+     "5, 6"
+    ],
+    [
+     890000009,
+     "Trombone",
+     "tb",
+     "5, 6"
+    ],
+    [
+     890000010,
+     "Alto Saxophone",
+     "as",
+     "5"
+    ],
+    [
+     890000011,
+     "Tenor Saxophone",
+     "ts",
+     "5, 6"
+    ],
+    [
+     890000012,
+     "Baritone Saxophone, Flute",
+     "bs",
+     "5, 6"
+    ],
+    [
+     890000013,
+     "Viola",
+     "vn",
+     "3, 6"
+    ],
+    [
+     890000014,
+     "Vocals",
+     "vo",
+     "3"
+    ]
+   ],
+   "tracks": [
+    [
+     "Project 42",
+     "8:16",
+     []
+    ],
+    [
+     "Ignition",
+     "5:36",
+     []
+    ],
+    [
+     "Cosmic Pioneer",
+     "7:15",
+     []
+    ],
+    [
+     "Can You Hear Me?",
+     "5:00",
+     []
+    ],
+    [
+     "New Home",
+     "7:34",
+     []
+    ],
+    [
+     "I Must Go",
+     "7:49",
+     []
+    ],
+    [
+     "To Infinity",
+     "4:49",
+     []
+    ],
+    [
+     "To Infinity (Bonus Track)",
+     "2:55",
+     []
+    ]
+   ],
+   "rev": 1,
+   "staff": [
+    [
+     890000006,
+     "producer",
+     "Producer"
+    ],
+    [
+     890000015,
+     "engineer",
+     "Mixed By, Mastered By"
+    ]
+   ]
   }
- ]
+ ],
+ "about": {
+  "7352215": {
+   "links": {
+    "site": "https://enricolenoci.com/",
+    "ig": "https://www.instagram.com/nuts_guitar/",
+    "fb": "https://www.facebook.com/nutsguitar/",
+    "yt": "https://www.youtube.com/@enricolenoci"
+   },
+   "photo": "https://enricolenoci.com/assets/img/avatar-720.jpg"
+  },
+  "890000001": {
+   "links": {
+    "bc": "https://davidseglitis.bandcamp.com/"
+   }
+  }
+ }
 }

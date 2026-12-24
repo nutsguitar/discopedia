@@ -586,7 +586,7 @@ def api_album(p):
             "label": a["label"], "catno": a["catno"], "country": a["country"], "styles": J(a["styles"], []),
             "versions": a["versions"], "studios": J(a["studios"], []), "recorded": J(a["recorded"], []),
             "sessions": J(a.get("sessions"), []), **rec_info(a), "notes": a["notes"], "cv": a.get("cover"), "covers": J(a.get("covers"), []),
-            "mbid": a.get("mbid"), "discogs": ("https://www.discogs.com/master/" + a["id"][1:]) if a["id"][0] == "m" else ("https://www.discogs.com/release/" + a["id"][1:]),
+            "partial": a["id"] in PARTIAL, "mbid": a.get("mbid"), "discogs": ("https://www.discogs.com/master/" + a["id"][1:]) if a["id"][0] == "m" else ("https://www.discogs.com/release/" + a["id"][1:]),
             "musicians": sorted(mus.values(), key=lambda m: (not m["lead"])), "staff": staff, "tracks": tr, "extra": extra,
             "single": is_single(a), "parent": parent_album(a) if is_single(a) else None}
 
@@ -634,7 +634,8 @@ def api_artist(p):
         c["norm"] = norm_title(c["title"])
     pe["name"] = clean(pe["name"])
     ex = pextra(pid)
-    pe["links"] = J(ex.get("links"), {}) or {}
+    pe["links"] = {**((cache_get("web1|%d" % pid) or {}).get("links") or {}), **(J(ex.get("links"), {}) or {}), **ABOUT.get(pid, {}).get("links", {})}
+    pe["wk"] = bool(pe.get("qid") or pe.get("wikiurl") or ex.get("qid") or ex.get("wikiurl") or (cache_get("web1|%d" % pid) or {}).get("qid"))
     return {"p": pe, "led": led, "side": side, "collabs": [dict(c, n=clean(c["n"])) for c in collabs(pid)],
             "prod": [album_card(a) for a in prod], "comp": comp, "nboot": nboot}
 
@@ -684,6 +685,12 @@ def cache_put(k, v):
     except Exception:
         pass
 
+def cache_del(keys):
+    try:
+        c = sqlite3.connect(CACHE_DB); c.executemany("DELETE FROM wiki WHERE k=?", [(k,) for k in keys]); c.commit(); c.close()
+    except Exception:
+        pass
+
 def http_json(url, timeout=8):
     with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=timeout) as r:
         return json.load(r)
@@ -693,9 +700,14 @@ def wp_summary(lg, title):
         d = http_json("https://%s.wikipedia.org/api/rest_v1/page/summary/%s" % (lg, urllib.parse.quote(title.replace(" ", "_"), safe="")))
         if d.get("type") == "standard":
             return d
-    except Exception:
-        pass
+    except Exception as e:
+        wiki_failed(e)
     return None
+
+def wiki_failed(e):
+    """Wikipedia non ha risposto (diverso da "la voce non c'e'"): il risultato non va tenuto per sempre."""
+    if not (isinstance(e, urllib.error.HTTPError) and e.code == 404):
+        local.wikibusy = True
 
 def commons(file, width=800):
     return "https://commons.wikimedia.org/wiki/Special:FilePath/%s?width=%d" % (urllib.parse.quote(file.replace(" ", "_")), width)
@@ -1011,20 +1023,38 @@ def apple_photo(pid, name):
             return ph
     return None
 
+def deezer_portrait(a):
+    """La foto Deezer di un artista, solo se e' un ritratto: chi non ne ha caricato uno si ritrova la copertina di un suo disco."""
+    u = (a or {}).get("picture_xl") if isinstance(a, dict) else None
+    m = re.search(r"/artist/([0-9a-f]+)/", u or "")
+    if not m:
+        return None
+    path = "artist/%s/albums?limit=200" % a["id"]
+    for _ in range(5):
+        d = deezer(path)
+        if "data" not in d:
+            raise NetBusy()   # senza l'elenco dei dischi non si puo' escludere una copertina
+        if any(x.get("md5_image") == m.group(1) for x in d["data"]):
+            return None
+        if not d.get("next"):
+            break
+        path = d["next"].split("api.deezer.com/", 1)[-1]
+    return u
+
 def deezer_photo(pid, name):
     """Foto artista da Deezer: dal collegamento MusicBrainz, oppure cercata e accettata solo se ha un nostro album con lo stesso titolo."""
     pe = person_full(pid) or {}
     if pe.get("deezer"):
-        a = deezer("artist/%s" % pe["deezer"])
-        u = a.get("picture_xl") if isinstance(a, dict) else None
-        return u if u and "/artist//" not in u else None
+        return deezer_portrait(deezer("artist/%s" % pe["deezer"]))
     ours = our_titles(pid)
     cands = [c for c in (deezer("search/artist?limit=10&q=" + urllib.parse.quote(name)).get("data") or [])
              if nkey(c.get("name")) == nkey(name) and c.get("picture_xl") and "/artist//" not in c["picture_xl"]]
     for c in cands[:3]:
         albs = deezer("artist/%d/albums?limit=200" % c["id"]).get("data") or []
         if any(title_ok(o, x.get("title")) for o in ours for x in albs):
-            return c["picture_xl"]
+            ph = deezer_portrait(c)
+            if ph:
+                return ph
     return None
 
 # ---------------------------------------------------------------- copertine tenute sul server
@@ -1216,14 +1246,112 @@ def pextra(pid):
     r = local.pp.execute("SELECT * FROM p WHERE id=?", (pid,)).fetchone()
     return dict(r) if r else {}
 
+ABOUT, PARTIAL = {}, set()   # da extra.json: siti, social e foto controllati a mano; dischi di cui non si conosce tutta la formazione
+def load_about():
+    try:
+        X = json.load(open(os.path.join(HERE, "extra.json"), encoding="utf-8"))
+        ABOUT.update({int(k): v for k, v in X.get("about", {}).items()})
+        PARTIAL.update(a["id"] for a in X["albums"] if a.get("partial"))
+    except (OSError, ValueError, KeyError) as e:
+        print("Siti e foto controllati a mano non caricati:", e, flush=True)
+
 def person_full(pid):
     """Persona del catalogo, completata con profilo e collegamenti."""
     pe = one("SELECT * FROM person WHERE id=?", pid)
     if pe:
-        for k, v in pextra(pid).items():
-            if k != "id" and v and not pe.get(k):
-                pe[k] = v
+        web = cache_get("web1|%d" % pid) or {}
+        for src in (pextra(pid), {k: web.get(k) for k in ("qid", "wikiurl")}):
+            for k, v in src.items():
+                if k != "id" and v and not pe.get(k):
+                    pe[k] = v
+        pe["links"] = {**(web.get("links") or {}), **(J(pe.get("links"), {}) or {}), **ABOUT.get(pid, {}).get("links", {})}
     return pe
+
+WEB_AGAIN = 30 * 86400
+_LINK_HOST = [("ig", r"(^|\.)instagram\.com$"), ("fb", r"(^|\.)facebook\.com$"), ("yt", r"(^|\.)youtube\.com$"), ("x", r"(^|\.)(twitter|x)\.com$"), ("tt", r"(^|\.)tiktok\.com$"),
+              ("bs", r"(^|\.)bsky\.app$"), ("bc", r"(^|\.)bandcamp\.com$"), ("sc", r"(^|\.)soundcloud\.com$")]
+def link_kind(u):
+    host = (urllib.parse.urlsplit(u).hostname or "").lower()
+    return next((k for k, rx in _LINK_HOST if re.search(rx, host)), None)
+
+def mb_get(path):
+    """MusicBrainz: al massimo una richiesta al secondo in tutto il server. None = non c'e'."""
+    with _mblock:
+        time.sleep(max(0, _mblast[0] + 1.1 - time.time()))
+        _mblast[0] = time.time()
+    try:
+        return http_json("https://musicbrainz.org/ws/2/" + path)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+def mb_links(pid):
+    """Sito, social e voce Wikidata dalla scheda MusicBrainz collegata proprio a questa scheda Discogs: mai per nome."""
+    d = mb_get("url?fmt=json&inc=artist-rels&resource=" + urllib.parse.quote("https://www.discogs.com/artist/%d" % pid, safe=""))
+    ids = {r["artist"]["id"] for r in (d or {}).get("relations", []) if r.get("artist")}
+    if len(ids) != 1:   # nessuna scheda, o piu' di una: meglio niente che il sito di un altro
+        return {}, None
+    links, qid = {}, None
+    for r in (mb_get("artist/%s?fmt=json&inc=url-rels" % ids.pop()) or {}).get("relations", []):
+        u = (r.get("url") or {}).get("resource") or ""
+        if r.get("ended") or not re.match(r"https?://", u):
+            continue
+        if r["type"] == "official homepage":
+            links.setdefault("site", u)
+        elif r["type"] == "wikidata":
+            qid = u.rsplit("/", 1)[-1]
+        elif link_kind(u):
+            links.setdefault(link_kind(u), u)
+    return links, qid
+
+WD_LINKS = (("P856", "site", "%s"), ("P2003", "ig", "https://www.instagram.com/%s"), ("P2013", "fb", "https://www.facebook.com/%s"), ("P2397", "yt", "https://www.youtube.com/channel/%s"),
+            ("P2002", "x", "https://x.com/%s"), ("P7085", "tt", "https://www.tiktok.com/@%s"), ("P3040", "sc", "https://soundcloud.com/%s"))
+def wd_links(claims):
+    """Sito e social da Wikidata: solo quelli ancora validi, prima il preferito."""
+    out = {}
+    for prop, k, form in WD_LINKS:
+        ok = [c for c in claims.get(prop) or [] if c.get("rank") != "deprecated" and "P582" not in (c.get("qualifiers") or {})]
+        ok.sort(key=lambda c: c.get("rank") != "preferred")
+        for c in ok:
+            v = ((c.get("mainsnak") or {}).get("datavalue") or {}).get("value")
+            if isinstance(v, str) and (k != "site" or re.match(r"https?://", v)):
+                out[k] = form % (v if k == "site" else urllib.parse.quote(v, safe="/"))
+                break
+    return out
+
+def api_web(p):
+    """Sito, social e voce Wikidata di chi nel catalogo non li ha: MusicBrainz e Wikidata. Solo quando qualcuno apre la pagina."""
+    pid = int((p.get("id") or ["0"])[0] or 0)
+    pe = person_full(pid)
+    if not pe:
+        return None
+    had = (pe.get("qid"), pe.get("wikiurl"))
+    key = "web1|%d" % pid
+    hit = cache_get(key)
+    if (not pe["links"].get("site") or not any(had)) and (hit is None or time.time() - hit["ts"] > WEB_AGAIN):
+        res, sure = {"ts": int(time.time()), "links": {}}, True
+        qid = pe.get("qid")
+        try:
+            if pid < 800000000:   # da qui in su sono persone aggiunte a mano, senza scheda Discogs
+                res["links"], q2 = mb_links(pid)
+                qid = qid or q2
+            if qid and re.fullmatch(r"Q\d+", qid):
+                e = http_json("https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&props=claims&ids=" + qid)["entities"][qid]
+                res["links"] = {**wd_links(e.get("claims") or {}), **res["links"]}
+                res["qid"] = qid
+        except Exception:
+            sure = False   # rete occupata: si riprova alla prossima visita
+        if sure or res["links"]:
+            if not sure:
+                res["ts"] -= WEB_AGAIN - 86400
+            cache_put(key, res)
+        pe = person_full(pid)
+        if (pe.get("qid"), pe.get("wikiurl")) != had:   # ora si sa quale voce leggere: foto e bio si rifanno
+            for lg in ("it", "en", "es"):
+                WCACHE.pop("v7|%d|%s" % (pid, lg), None)
+            cache_del(["v7|%d|%s" % (pid, lg) for lg in ("it", "en", "es")])
+    return {"links": pe["links"], "more": (pe.get("qid"), pe.get("wikiurl")) != had}
 
 class _SafeRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -1240,22 +1368,15 @@ def safe_url(u):
         if not ipaddress.ip_address(i[4][0].split("%")[0]).is_global:
             raise ValueError("ip")
 
-def api_site(p):
-    """Breve estratto e pagina della biografia dal sito ufficiale; solo se il sito parla davvero dell'artista."""
-    pid = int((p.get("id") or ["0"])[0] or 0)
-    pe = person_full(pid)
-    site = (J((pe or {}).get("links"), {}) or {}).get("site")
-    if not site:
-        return None
-    key = "site1|%d" % pid
-    hit = cache_get(key)
-    if hit is not None and time.time() - hit.get("ts", 0) < 30 * 86400:
-        return hit
-    res = {"ts": int(time.time()), "site": site}
-    try:
-        safe_url(site)
-        op = urllib.request.build_opener(_SafeRedirect())
-        r = op.open(urllib.request.Request(site, headers={"User-Agent": "Mozilla/5.0 (compatible; %s)" % UA, "Accept": "text/html"}), timeout=8)
+BIO_LINK = r"(full |short |official |my |the |la |mi )?(bio|bios|biography|biografia|biographie|biografie|about|about me|about us|about the artist|chi sono|la storia|sobre mi|acerca de|artist bio)"
+_BIO_ID = r"(bio|biography|biografia|biographie|about|aboutme|about-me|chi-sono|sobre-mi)"
+_BIO_NO = re.compile(r"cookie|privacy|copyright|©|all rights reserved|tutti i diritti|newsletter|subscribe|javascript|lorem ipsum|add to cart|password", re.I)
+
+def site_page(u):
+    """Una pagina del sito ufficiale: indirizzo finale e testo HTML."""
+    safe_url(u)
+    op = urllib.request.build_opener(_SafeRedirect())
+    with op.open(urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0 (compatible; %s)" % UA, "Accept": "text/html"}), timeout=8) as r:
         if "html" not in (r.headers.get("Content-Type") or "html"):
             raise ValueError("tipo")
         raw = r.read(500000)
@@ -1264,31 +1385,172 @@ def api_site(p):
             h = raw.decode((r.headers.get_content_charset() or (m.group(1).decode() if m else "utf-8")), "replace")
         except LookupError:
             h = raw.decode("utf-8", "replace")
-        meta = {}
-        for t in re.findall(r"<meta\b[^>]*>", h[:200000], re.I):
-            n = re.search(r"(?:name|property)\s*=\s*[\"']([^\"']+)", t, re.I)
-            c = re.search(r"content\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", t, re.I)
-            if n and c:
-                meta.setdefault(n.group(1).lower(), html.unescape(c.group(1) or c.group(2) or "").strip())
-        tm = re.search(r"<title[^>]*>(.*?)</title>", h, re.I | re.S)
-        title = html.unescape(re.sub(r"\s+", " ", tm.group(1))).strip() if tm else ""
-        body = re.sub(r"<(script|style)\b.*?</\1>|<[^>]+>", " ", h, flags=re.I | re.S)
-        d = re.sub(r"\s+", " ", meta.get("description") or meta.get("og:description") or "").strip()
+        return r.geturl(), h
+
+from html.parser import HTMLParser
+class Page(HTMLParser):
+    """Una pagina web letta una volta sola, dall'inizio alla fine: titolo, descrizioni, collegamenti, immagini e testo a blocchi."""
+    SKIP = {"script", "style", "noscript", "svg", "form", "select", "template"}
+    BLOCK = {"p", "div", "section", "article", "h1", "h2", "h3", "h4", "h5", "h6", "li", "ul", "ol", "table", "tr", "td", "header", "footer", "main", "aside", "figure", "figcaption", "blockquote", "nav"}
+    def __init__(self, h):
+        super().__init__(convert_charrefs=True)
+        self.meta, self.links, self.imgs, self.blocks, self.marks = {}, [], [], [], []
+        self.title, self.buf, self.off, self.nav, self.a, self.br, self.intitle, self.tag = "", [], None, 0, None, 0, False, ""
+        try:
+            self.feed(h); self.close()
+        except (AssertionError, ValueError):   # pagina scritta male: si tiene cio' che si e' letto
+            pass
+        self.cut()
+    def cut(self):
+        x = re.sub(r"\s+", " ", "".join(self.buf)).strip()
+        self.buf = []
+        if x:
+            self.blocks.append((self.tag, x))
+    def handle_starttag(self, tag, attrs):
+        if self.off:
+            return
+        if tag in self.SKIP:
+            self.off = tag
+            return
+        d = {k: v or "" for k, v in attrs}
+        if tag == "meta":
+            n = (d.get("property") or d.get("name") or "").lower()
+            if n and "content" in d:
+                self.meta.setdefault(n, d["content"].strip())
+        elif tag == "img":
+            self.imgs.append((d.get("src") or "", d.get("alt") or ""))
+        elif tag == "a" and d.get("href"):
+            self.a = [d["href"].strip(), []]
+        elif tag == "title":
+            self.intitle = not self.title
+        if tag == "br":
+            self.br += 1
+            self.buf.append(" ")
+            if self.br > 1:
+                self.cut()
+        elif tag in self.BLOCK:
+            self.cut()
+            self.tag = tag
+        if tag == "nav":
+            self.nav += 1
+        for k in ("id", "name"):
+            if d.get(k) and tag != "meta":
+                self.marks.append((d[k].lower(), len(self.blocks)))
+    def handle_endtag(self, tag):
+        if self.off:
+            if tag == self.off:
+                self.off = None
+            return
+        if tag == "a" and self.a:
+            self.links.append((self.a[0], " ".join(_words("".join(self.a[1])[:200]))))
+            self.a = None
+        elif tag == "title":
+            self.intitle = False
+        elif tag in self.BLOCK:
+            self.cut()
+            self.tag = ""
+        if tag == "nav":
+            self.nav = max(0, self.nav - 1)
+    def handle_data(self, x):
+        if self.off:
+            return
+        if self.intitle:
+            self.title += x
+            return
+        if self.a and len(self.a[1]) < 50:
+            self.a[1].append(x)
+        if x.strip():
+            self.br = 0
+        if not self.nav:
+            self.buf.append(x)
+
+def bio_text(pg, name, frag=None, whole=False):
+    """Le prime frasi della biografia. Parte dalla sezione indicata (#bio) o dal titolo "Biografia"; whole = tutta la pagina e' la biografia."""
+    at = next((i for m, i in pg.marks if frag and m == frag.lower()), None)
+    if at is None and not whole:
+        at = next((i for m, i in pg.marks if re.fullmatch(_BIO_ID, m)), None)
+        if at is None:
+            at = next((i for i, (tag, x) in enumerate(pg.blocks) if re.fullmatch("h[1-4]", tag) and len(x) < 60 and re.fullmatch(BIO_LINK, " ".join(_words(x)))), None)
+        if at is None:
+            return None
+    last, out = set(_words(name)[-1:]), []
+    for tag, x in pg.blocks[at or 0:]:
+        if len(x) < 80 or _BIO_NO.search(x) or not re.search(r"[.!?…]", x):
+            if out:
+                break
+            continue
+        if not out and not (last & set(_words(x[:3000]))):   # la biografia comincia dove si parla dell'artista
+            continue
+        out.append(x[:3000])
+        if sum(map(len, out)) > 450:
+            break
+    x = " ".join(out)
+    if len(x) > 450:   # un estratto, non tutto il testo: e' dell'artista
+        cut = [m.end() for m in re.finditer(r"[.!?…][\"”»)]*(?=\s+[A-ZÀ-Þ\"“«])", x[:450])]
+        x = x[:cut[-1]] if cut and cut[-1] > 150 else x[:450].rsplit(" ", 1)[0] + "…"
+    return x or None
+
+def site_photo(pg, base, name):
+    """Ritratto dal sito ufficiale: solo se il nome del file o la descrizione dicono che e' l'artista."""
+    nm = "".join(_words(name))
+    if len(nm) < 5:
+        return None
+    cands = [(pg.meta.get("og:image"), pg.meta.get("og:image:alt") or "")] + pg.imgs[:80]
+    for u, alt in cands:
+        u = urllib.parse.urljoin(base, (u or "").strip())
+        x = urllib.parse.urlsplit(u)
+        if x.scheme != "https" or not re.search(r"\.(jpe?g|png|webp)$", x.path, re.I):
+            continue
+        txt = alt + " " + urllib.parse.unquote(x.path.rsplit("/", 1)[-1])
+        if nm in "".join(_words(txt)) and not re.search(r"logo|icon|cover|album|artwork|copertina|poster|flyer|banner|\bcd\b", txt, re.I):
+            return u
+    return None
+
+def api_site(p):
+    """Estratto e pagina della biografia dal sito ufficiale; solo se il sito parla davvero dell'artista."""
+    pid = int((p.get("id") or ["0"])[0] or 0)
+    pe = person_full(pid)
+    site = ((pe or {}).get("links") or {}).get("site")
+    if not site:
+        return None
+    key = "site2|%d" % pid
+    hit = cache_get(key)
+    if hit is not None and hit.get("site") == site and time.time() - hit.get("ts", 0) < (86400 if hit.get("err") else 30 * 86400):
+        return hit
+    name = clean(pe["name"])
+    res = {"ts": int(time.time()), "site": site}
+    try:
+        base, h = site_page(site)
+        pg = Page(h)
+        title = re.sub(r"\s+", " ", pg.title).strip()
+        body = " ".join(x for _, x in pg.blocks)
+        d = re.sub(r"\s+", " ", pg.meta.get("description") or pg.meta.get("og:description") or "").strip()
         squash = lambda x: "".join(_words(x))
-        nm = _words(clean(pe["name"]))
-        about = squash(title + " " + d + " " + meta.get("og:title", "") + " " + body[:60000])
-        res["ok"] = bool(nm) and (squash(clean(pe["name"])) in about or (len(nm) > 1 and len(nm[-1]) > 3 and nm[-1] in about and nm[0] in about))
+        nm = _words(name)
+        about = squash(title + " " + d + " " + pg.meta.get("og:title", "") + " " + body[:60000])
+        res["ok"] = bool(nm) and (squash(name) in about or (len(nm) > 1 and len(nm[-1]) > 3 and nm[-1] in about and nm[0] in about))
         if res["ok"]:
             if len(d) > 60 and not re.search(r"wix|squarespace|just another wordpress|coming soon|lorem", d, re.I):
                 res["d"] = d if len(d) <= 220 else d[:220].rsplit(" ", 1)[0] + "…"
-            base = r.geturl()
-            for m in re.finditer(r"<a\b[^>]*href\s*=\s*[\"']([^\"'#]+)[\"'][^>]*>(.*?)</a>", h, re.I | re.S):
-                tx = " ".join(_words(re.sub(r"<[^>]+>", " ", m.group(2))))
-                if re.fullmatch(r"(full |short |official )?(bio|biography|biografia|biographie|about|about me|about us|chi sono|la storia|artist bio)", tx):
-                    u = urllib.parse.urljoin(base, html.unescape(m.group(1)))
+            ph = site_photo(pg, base, name)
+            if ph:
+                res["img"] = ph
+            for href, tx in pg.links:
+                if re.fullmatch(BIO_LINK, tx):
+                    u = urllib.parse.urljoin(base, href)
                     if urllib.parse.urlsplit(u).scheme in ("http", "https"):
                         res["bio"] = u
                         break
+            page, frag = urllib.parse.urldefrag(res.get("bio") or base)
+            if page.rstrip("/") == urllib.parse.urldefrag(base)[0].rstrip("/"):   # sito di una pagina sola: la biografia e' una sezione
+                x = bio_text(pg, name, frag)
+            else:
+                try:
+                    x = bio_text(Page(site_page(page)[1]), name, frag or None, whole=True)
+                except Exception:   # la pagina della biografia non si apre: resta la descrizione del sito
+                    x = None
+            if x:
+                res["x"] = x
     except Exception as e:
         res["err"] = type(e).__name__
         if isinstance(e, (urllib.error.HTTPError,)) and e.code in (401, 403, 405, 406, 429, 503):
@@ -1297,19 +1559,34 @@ def api_site(p):
     return res
 
 def api_wiki(p):
+    """Foto e biografia di un artista."""
+    pid = int((p.get("id") or ["0"])[0] or 0)
+    res = _wiki(p)
+    ph = ABOUT.get(pid, {}).get("photo")
+    if not ph and not (res or {}).get("img"):   # nessun ritratto altrove: quello del sito ufficiale, se e' gia' stato letto
+        ph = (cache_get("site2|%d" % pid) or {}).get("img")
+    if not ph:
+        return res
+    res = {k: v for k, v in (res or {}).items() if k != "fit"}
+    return dict(res, img=ph)
+
+WAGAIN = {}
+def _wiki(p):
     """Foto e biografia: Wikidata (collegato da MusicBrainz) e Wikipedia nella lingua scelta; ripiego sulla scheda Discogs."""
     lang = (p.get("lang") or ["it"])[0]
     pid = int((p.get("id") or ["0"])[0] or 0)
     pe = person_full(pid) if pid else None
     if not pe:
         return None
-    key, old = "v6|%d|%s" % (pid, lang), "v5|%d|%s" % (pid, lang)
-    if key in WCACHE:
+    key, old = "v7|%d|%s" % (pid, lang), "v6|%d|%s" % (pid, lang)
+    if key in WCACHE and time.time() < WAGAIN.get(key, float("inf")):
         return WCACHE[key]
+    local.wikibusy = False
     hit = cache_get(key)
     if hit is None:
-        o = cache_get(old)
-        if o and o.get("img") and (o.get("x") or not (pe.get("profile") or pe.get("wikiurl"))):
+        o = None if (cache_get("web1|%d" % pid) or {}).get("qid") else cache_get(old)
+        if o and o.get("img") and "dzcdn.net" not in o["img"] and (   # le foto Deezer salvate prima potevano essere copertine
+                (o.get("x") and (o.get("src") == "wikipedia" and o.get("lang") == lang or not (pe.get("qid") or pe.get("wikiurl")))) or not (pe.get("profile") or pe.get("wikiurl"))):
             hit = o
     if hit is not None:
         WCACHE[key] = hit or None
@@ -1326,8 +1603,8 @@ def api_wiki(p):
                     d = http_json("https://%s.wikipedia.org/w/api.php?action=query&prop=pageprops&redirects=1&format=json&titles=%s" % (tl, urllib.parse.quote(title)))
                     for pg in d.get("query", {}).get("pages", {}).values():
                         qid = (pg.get("pageprops") or {}).get("wikibase_item") or qid
-                except Exception:
-                    pass
+                except Exception as e:
+                    wiki_failed(e)
     if qid:
         try:
             e = http_json("https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&props=sitelinks%%7Cclaims&ids=%s" % qid)["entities"][qid]
@@ -1339,16 +1616,16 @@ def api_wiki(p):
                 if lg + "wiki" in sl:
                     tl, title = lg, sl[lg + "wiki"]["title"]
                     break
-        except Exception:
-            pass
+        except Exception as e:
+            wiki_failed(e)
     if title and tl != lang and not qid:
         try:  # stessa voce nella lingua scelta
             d = http_json("https://%s.wikipedia.org/w/api.php?action=query&prop=langlinks&lllang=%s&redirects=1&format=json&titles=%s" % (tl, lang, urllib.parse.quote(title)))
             for pg in d.get("query", {}).get("pages", {}).values():
                 for ll in pg.get("langlinks", []):
                     tl, title = lang, ll["*"]
-        except Exception:
-            pass
+        except Exception as e:
+            wiki_failed(e)
     if title:
         summ = wp_summary(tl, title)
     if not summ and not qid and not wurl:  # ultimo tentativo per nome, solo se chiaramente un musicista jazz
@@ -1365,7 +1642,7 @@ def api_wiki(p):
             img = (summ.get("originalimage") or summ.get("thumbnail") or {}).get("source")
     elif pe.get("profile"):
         res = {"x": pe["profile"], "u": "https://www.discogs.com/artist/%d" % pid, "src": "discogs", "lang": "en"}
-    best, busy = None, False
+    best, busy = None, local.wikibusy
     for f in (apple_photo, spotify_photo, deezer_photo):
         try:
             best = f(pid, name)
@@ -1387,6 +1664,7 @@ def api_wiki(p):
         res["img"] = img
     res = res or None
     WCACHE[key] = res
+    WAGAIN[key] = time.time() + 600 if busy else float("inf")   # qualcuno non ha risposto: si riprova tra dieci minuti
     if not busy and (summ or img or not (qid or wurl)):  # salva su disco solo se la rete ha risposto
         cache_put(key, res or {})
     return res
@@ -1833,7 +2111,7 @@ def post_same(b):
 
 POSTS = {"match": post_match, "same": post_same}
 
-ROUTES = {"search": api_search, "album": api_album, "artist": api_artist, "pair": api_pair, "label": api_label, "home": api_home, "wiki": api_wiki, "constellation": api_constellation, "suggest": api_suggest, "tunes": api_tunes, "tune": api_tune, "who": api_who, "stars": api_stars, "links": api_links, "cover": api_cover, "libmeta": api_libmeta, "match": api_match, "config": api_config, "site": api_site}
+ROUTES = {"search": api_search, "album": api_album, "artist": api_artist, "pair": api_pair, "label": api_label, "home": api_home, "wiki": api_wiki, "constellation": api_constellation, "suggest": api_suggest, "tunes": api_tunes, "tune": api_tune, "who": api_who, "stars": api_stars, "links": api_links, "cover": api_cover, "libmeta": api_libmeta, "match": api_match, "config": api_config, "site": api_site, "web": api_web}
 
 class H(BaseHTTPRequestHandler):
     timeout = 60   # una connessione aperta e muta non resta appesa per sempre
@@ -2251,6 +2529,7 @@ if __name__ == "__main__":
         build_main()
     if not assemble() and not os.path.exists(DB):
         sys.exit("Manca catalog.sqlite nella stessa cartella di server.py")
+    load_about()
     try:
         apply_extra()
     except Exception as e:
