@@ -380,6 +380,7 @@ def run_build():
     load_pools()
     match_albums.cache_clear()
     _person_named.cache_clear()
+    _person_near.cache_clear()
 
 class no_build:
     """Mentre si scrive nel catalogo la preparazione si ferma e poi riparte: altrimenti lo terrebbe occupato e nessuno potrebbe leggerlo."""
@@ -443,6 +444,53 @@ def _person_named(key):
 def person_named(ws):
     return _person_named(" ".join(ws))
 
+def slip(a, b):
+    """Una svista di battitura: una lettera sbagliata, in piu', in meno o scambiata con la vicina (due nelle parole lunghe)."""
+    n = max(len(a), len(b))
+    most = 0 if n < 4 else 1 if n < 8 else 2
+    if abs(len(a) - len(b)) > most:
+        return False
+    old, row = [], list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        older, old, row = old, row, [i]
+        for j, y in enumerate(b, 1):
+            d = min(old[j] + 1, row[-1] + 1, old[j - 1] + (x != y))
+            if i > 1 and j > 1 and x == b[j - 2] and a[i - 2] == y:
+                d = min(d, older[j - 2] + 1)
+            row.append(d)
+    return row[-1] <= most
+
+@lru_cache(maxsize=4096)
+def _person_near(key):
+    ws = key.split()
+    if not 2 <= len(ws) <= 4 or ws[0] in STOPW or ws[-1] in STOPW or not sdb():
+        return None
+    for start in (2, 0):   # prima chi ha le stesse due lettere iniziali ('gets' -> 'Getz'), poi gli altri ('jhon' -> 'John')
+        best = None
+        for i, w in enumerate(ws):
+            rest = ws[:i] + ws[i + 1:]
+            if len(w) < 3 or max(map(len, rest)) < 3:
+                continue
+            m = " ".join('"%s"' % x for x in rest) + (' "%s"*' % w[:start] if start else "")
+            try:   # si leggono solo i nomi piu' diffusi che hanno le altre parole giuste
+                rows = sdb().execute("SELECT pid, name, n FROM fp WHERE fp MATCH ? ORDER BY rowid LIMIT 150", (m,)).fetchall()
+            except sqlite3.Error:
+                check_time()
+                return None
+            for x in rows:
+                if (x["n"] or 0) < 5 or best and x["n"] <= best[1]:
+                    continue
+                nw = _words(clean(x["name"]))
+                if len(nw) == len(ws) and nw[:i] + nw[i + 1:] == rest and slip(w, nw[i]):
+                    best = ({"id": x["pid"], "n": clean(x["name"])}, x["n"])
+        if best:
+            return best[0]
+    return None
+
+def person_near(ws):
+    """Come person_named, ma accetta una parola scritta con una svista: 'stan gets' -> Stan Getz."""
+    return person_named(ws) or _person_near(" ".join(ws))
+
 def mono_search(s, out):
     """Artisti con un nome solo ('homogenic bjork', 'radiohead kid a'): titolo esatto in cima; titoli simili solo se non c'e' altro."""
     ws = _words(s)
@@ -502,31 +550,58 @@ def smart_search(s, out):
         splits.append((_words(parts[0]), _words(parts[1])))
     for i in range(1, len(ws)):
         splits.append((ws[:i], ws[i:]))
-    # 1. due musicisti: incrocio
+    whole = any(_words(a["t"]) == ws for a in out["albums"][:10])
+    me = person_named(ws)
+    def exact(w):   # 'miles davis' e' un nome intero: 'miles' da solo non e' Butch Miles
+        x = person_named(w)
+        return None if x and me and len(w) < 2 and x["id"] != me["id"] else x
+    if find_pair(splits, out, exact):
+        return
+    # nessuna coppia con i nomi scritti cosi': si riprova ammettendo una svista ('stan gets oscar peterson')
+    slips = not (me or whole or len(ws) > 8 or any(person_named(x) and person_named(y) for x, y in splits))
+    if slips and find_pair(splits, out, person_near) or find_by(splits, out, exact, whole) or not slips:
+        return
+    if not any(_words(clean(x["name"])) == ws for x in out["people"]):
+        pa = _person_near(" ".join(ws))
+        if pa:
+            out["people"] = person_row(pa["id"]) + [x for x in out["people"] if x["id"] != pa["id"]]
+            return
+    if not out["albums"]:
+        find_by(splits, out, lambda w: None if person_named(w) else _person_near(" ".join(w)), whole)
+
+def person_row(pid):
+    """Come una riga di people_named, con gli anni di attivita'."""
+    y = sdb().execute("SELECT min(y) y0, max(y) y1 FROM pc WHERE person=?", (pid,)).fetchone()
+    return [dict(r, y0=y["y0"], y1=y["y1"]) for r in q("SELECT id, name, instrument, n_albums FROM person WHERE id=?", pid)]
+
+def find_pair(splits, out, named):
+    """Due musicisti: incrocio. named = come si riconosce un nome."""
     for x, y in splits:
         if len(x) + len(y) < 2:
             continue
-        pa = person_named(x)
-        pb = person_named(y) if pa else None
+        pa = named(x)
+        pb = named(y) if pa else None
         if pa and pb and pa["id"] != pb["id"]:
             if sdb():
                 ids = [r["rid"] for r in sdb().execute("""SELECT x.rid FROM pc x CROSS JOIN pc y ON y.person=? AND y.rid=x.rid
                        WHERE x.person=? AND x.comp=0 ORDER BY x.y IS NULL, x.y""", (pb["id"], pa["id"]))]
                 if ids:
                     out["pair"] = {"a": pa, "b": pb, "albums": [album_card(a) for a in by_rid(ids[:30])], "n": len(ids)}
-                    return
+                    return True
                 continue
             r = api_pair({"a": [str(pa["id"])], "b": [str(pb["id"])]})
             if r["albums"]:
                 out["pair"] = {"a": pa, "b": pb, "albums": r["albums"][:30], "n": len(r["albums"])}
-                return
-    # 2. artista + titolo ('giant steps' e' gia' un titolo: non cercare un signor Giant)
-    whole = any(_words(a["t"]) == ws for a in out["albums"][:10])
+                return True
+    return False
+
+def find_by(splits, out, named, whole):
+    """Artista + titolo ('giant steps' e' gia' un titolo: non cercare un signor Giant)."""
     for x, y in splits:
         for who, tw in ((x, y), (y, x)):
             if whole and len(who) < 2:
                 continue
-            pa = person_named(who)
+            pa = named(who)
             if not pa or not tw:
                 continue
             hits = [a for a in artist_albums(pa["id"], tw) if all(any(t.startswith(w) for t in _words(atitle(a))) for w in tw)]
@@ -536,7 +611,8 @@ def smart_search(s, out):
                 ids = {a["id"] for a in top}
                 out["albums"] = top + [a for a in out["albums"] if a["id"] not in ids]
                 out["by"] = pa
-                return
+                return True
+    return False
 
 def rec_info(a):
     """Registrazione e uscita, separate: sessioni datate (MusicBrainz) oppure date lette nelle note del disco (Discogs)."""
@@ -2416,6 +2492,7 @@ def _add_albums(people, albums):
             os.utime(MATCH_DB)
             match_albums.cache_clear()
         _person_named.cache_clear()
+        _person_near.cache_clear()
         return [a["title"] for a in todo]
 
 def apply_extra():
