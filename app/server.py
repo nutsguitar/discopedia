@@ -5,11 +5,13 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from functools import lru_cache
 import social
 import html
+import itertools
 import queue
 import hashlib
 from recdates import recordings
 import matching
 import lineup
+import works
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "catalog.sqlite")
@@ -315,7 +317,7 @@ def wait_quiet(most=20):
         time.sleep(0.3)
 
 def todo_build():
-    return [n for n, ok in (("liste", is_fresh(POOLS_F)), ("ricerca", is_fresh(SEARCH_DB)), ("importazioni", is_fresh(MATCH_DB)), ("persone", os.path.exists(PEOPLE_DB))) if not ok]
+    return [n for n, ok in (("liste", is_fresh(POOLS_F)), ("ricerca", is_fresh(SEARCH_DB)), ("importazioni", is_fresh(MATCH_DB)), ("autori", is_fresh(WORKS_DB)), ("persone", os.path.exists(PEOPLE_DB))) if not ok]
 
 def build_main():
     """Processo a parte (server.py --indici)."""
@@ -337,7 +339,7 @@ def build_main():
     except OSError:
         sys.exit("La preparazione e' gia' in corso.")
     bad = 0
-    for f in (build_pools, build_search, build_match, get_people):
+    for f in (build_pools, build_search, build_match, build_works, get_people):
         try:
             f()
         except Exception as e:
@@ -382,6 +384,7 @@ def run_build():
     match_albums.cache_clear()
     _person_named.cache_clear()
     _person_near.cache_clear()
+    title_works.cache_clear()
 
 class no_build:
     """Mentre si scrive nel catalogo la preparazione si ferma e poi riparte: altrimenti lo terrebbe occupato e nessuno potrebbe leggerlo."""
@@ -639,6 +642,7 @@ def api_album(p):
     cr = q("""SELECT c.person, c.kind, c.role, c.cat, c.tracks, p.name, p.instrument FROM credit c
               LEFT JOIN person p ON p.id=c.person WHERE c.album=?""", aid)
     tr = q("SELECT pos,title,dur,composers,norm FROM track WHERE album=? ORDER BY n", aid)
+    lead = real_leaders(a["leaders"])
     for i, t in enumerate(tr):
         t["i"] = i
         t["composers"] = [clean(x) for x in J(t["composers"], [])]
@@ -648,8 +652,19 @@ def api_album(p):
         elif t.get("norm"):
             tu = one("SELECT composers, n FROM tune WHERE norm=?", t["norm"])
             t["v"] = tu["n"] if tu else 0
-            if not t["composers"] and tu and not lineup.generic(t["norm"], t["title"]):
-                t["composers"] = J(tu["composers"], [])
+            T = None if lineup.generic(t["norm"], t["title"]) else title_works(t["norm"])
+            if T:
+                i_, sure = T.pick(t["composers"], lead)
+                if i_ >= 0:
+                    t["w"] = T.W[i_][0]
+                    if not t["composers"]:
+                        t["composers"] = T.W[i_][0]
+                        if not sure:
+                            t["mb"] = 1
+                if i_ != 0 or T.level < 2:     # il numero di versioni riguarda il titolo, non per forza questo brano
+                    t["many"] = 1
+            elif not t["composers"] and tu and not lineup.generic(t["norm"], t["title"]):
+                t["composers"] = J(tu["composers"], [])    # indice degli autori non ancora pronto
     lineup.headings(tr)
     lineup.head_dates(tr, a["year"])
     pertrack = lineup.assign([c for c in cr if c["kind"] == "musician"], tr, POSITIONS.get(aid))
@@ -1859,25 +1874,102 @@ def norm_title(t):
     t = re.sub(r"[^a-z0-9]+", " ", t).strip()
     return re.sub(r"^(the|a|an) ", "", t)
 
+WORKS_DB = os.path.join(HERE, "works1.sqlite")   # nome nuovo = indice rifatto da capo
+NOBODY = {"various", "various artists", "unknown artist", "no artist", "traditional", "anonymous"}
+
+def build_works():
+    """Per ogni titolo, gli autori indicati nei dischi: serve a non confondere brani diversi che si chiamano uguale."""
+    if is_fresh(WORKS_DB):
+        return
+    tmp = WORKS_DB + ".tmp"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    free = shutil.disk_usage(HERE).free / 1e9
+    if free < 3:
+        raise RuntimeError("servono 3 GB liberi sul disco, ce ne sono %.1f" % free)
+    print("Preparo gli autori dei brani (qualche minuto, solo la prima volta)...", flush=True)
+    group = glead()
+    def who(raw):
+        return json.dumps(sorted({group.get(x["id"], x["id"]) for x in J(raw, []) if clean(x["n"]).lower() not in NOBODY}))
+    s = sqlite3.connect(tmp)
+    s.create_function("who", 1, who, deterministic=True)
+    s.execute("ATTACH ? AS c", (DB,))
+    s.executescript("""
+PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-48000;
+CREATE TABLE a(id TEXT PRIMARY KEY, l TEXT) WITHOUT ROWID;
+INSERT OR IGNORE INTO a SELECT id, who(leaders) FROM c.album;
+CREATE TABLE e AS SELECT t.norm norm, t.composers co, a.l l FROM c.track t CROSS JOIN a ON a.id=t.album
+  WHERE t.composers NOT IN ('', '[]') AND t.norm<>'';
+DROP TABLE a;
+CREATE TABLE w(norm TEXT PRIMARY KEY, total INTEGER, cl TEXT) WITHOUT ROWID;""")
+    buf = []
+    for norm, rows in itertools.groupby(s.execute("SELECT norm, co, l FROM e ORDER BY norm"), key=lambda r: r[0]):
+        if lineup.generic(norm):
+            continue
+        W, total = works.cluster([([clean(x) for x in J(co, [])], tuple(json.loads(l))) for _, co, l in rows])
+        if W:
+            buf.append((norm, total, json.dumps(W, ensure_ascii=False, separators=(",", ":"))))
+        if len(buf) > 5000:
+            s.executemany("INSERT INTO w VALUES(?,?,?)", buf)
+            buf.clear()
+    s.executemany("INSERT INTO w VALUES(?,?,?)", buf)
+    s.execute("DROP TABLE e")
+    s.commit()
+    s.execute("DETACH c")
+    s.execute("VACUUM")
+    s.close()
+    os.replace(tmp, WORKS_DB)
+    print("Autori dei brani pronti.", flush=True)
+
+@lru_cache(maxsize=2000)
+def title_works(norm):
+    """Gli autori conosciuti per un titolo, o None se l'indice non e' ancora pronto."""
+    if not os.path.exists(WORKS_DB):
+        return None
+    c = open_ro(WORKS_DB)
+    try:
+        r = c.execute("SELECT total, cl FROM w WHERE norm=?", (norm,)).fetchone()
+    finally:
+        c.close()
+    return works.Title(json.loads(r[1]), r[0]) if r else works.Title([], 0)
+
+def real_leaders(raw):
+    return [(x["id"], x["n"]) for x in leaders_of(raw) if x["n"].lower() not in NOBODY]
+
+def tune_authors(r):
+    """Autori nell'elenco dei brani: uno solo se e' chiaro, altrimenti i piu' diffusi separati (alt)."""
+    old, r["composers"] = J(r["composers"], []), []
+    if lineup.generic(r["norm"], r["title"]):
+        return r
+    T = title_works(r["norm"])
+    if T is None:
+        r["composers"] = old
+    elif T.level:
+        r["composers"] = T.W[0][0]
+        if T.level == 1:
+            r["mb"] = 1
+    elif T.W:
+        if sum(w[1] for w in T.W[:2]) * 2 >= T.total:
+            r["alt"] = [w[0] for w in T.W[:2]]
+        r["many"] = 1
+    return r
+
 def api_tunes(p):
     s = norm_title((p.get("q") or [""])[0])
     if len(s) < 2:
         res = [r for r in q("SELECT * FROM tune ORDER BY n DESC LIMIT 120") if not lineup.generic(r["norm"])][:60]
-        for r in res:
-            r["composers"] = J(r["composers"], [])
-        return {"tunes": res}
+        return {"tunes": [tune_authors(r) for r in res]}
     res = [r for r in (one("SELECT * FROM tune WHERE norm=?", i) for i in fts("ft", "norm", s, 40)) if r and not lineup.spoken(r["title"])]
-    for r in res:
-        r["composers"] = [] if lineup.generic(r["norm"]) else J(r["composers"], [])
-    return {"tunes": res}
+    return {"tunes": [tune_authors(r) for r in res]}
 
 def api_tune(p):
     n = p["n"][0]
     tu = one("SELECT * FROM tune WHERE norm=?", n)
     if not tu:
         return None
-    tu["composers"] = [] if lineup.generic(n, tu["title"]) else J(tu["composers"], [])
-    rows = q("""SELECT DISTINCT a.*, t.title tt, t.dur FROM track t JOIN album a ON a.id=t.album
+    tune_authors(tu)
+    T = None if lineup.generic(n, tu["title"]) else title_works(n)
+    rows = q("""SELECT DISTINCT a.*, t.title tt, t.dur, t.composers co FROM track t JOIN album a ON a.id=t.album
                 WHERE t.norm=? AND a.comp=0 ORDER BY a.year IS NULL, a.year, a.versions DESC LIMIT 4000""", n)
     seen, out = set(), []
     for r in rows:
@@ -1885,8 +1977,28 @@ def api_tune(p):
             continue
         seen.add(r["id"])
         c = album_card(r); c["tt"] = r["tt"]; c["dur"] = r["dur"]
+        if T:
+            c["w"], sure = T.pick([clean(x) for x in J(r["co"], [])], real_leaders(r["leaders"]))
+            if c["w"] >= 0 and not sure:
+                c["mb"] = 1
         out.append(c)
-    return {"tune": tu, "versions": out}
+    if not T:
+        return {"tune": tu, "versions": out, "works": []}
+    n_of = {}
+    for c in out:
+        n_of[c["w"]] = n_of.get(c["w"], 0) + 1
+    top = sorted((i for i in n_of if i >= 0), key=lambda i: (-n_of[i], i))
+    main = [i for k, i in enumerate(top) if k < 8 and (k == 0 or n_of[i] >= (max(2, len(out) // 100) if T.level else min(3, 2 + len(out) // 200)))]
+    ws = [{"w": i, "c": T.W[i][0], "n": n_of[i]} for i in main]
+    rest = set(top) - set(main)
+    for c in out:      # -1 = autore non indicato, -2 = altri autori
+        if c["w"] in rest:
+            c["w"] = -2
+    if rest:
+        ws.append({"w": -2, "c": [], "n": sum(n_of[i] for i in rest)})
+    if -1 in n_of:
+        ws.append({"w": -1, "c": [], "n": n_of[-1]})
+    return {"tune": tu, "versions": out, "works": ws}
 
 def api_who(p):
     name = p["n"][0]
@@ -2414,7 +2526,7 @@ def _add_albums(people, albums):
             todo = [a for a in albums if (c.execute("SELECT v FROM meta WHERE k=?", ("extra:" + a["id"],)).fetchone() or [None])[0] != rev(a)]
             if not todo:
                 return []
-            mfresh, pfresh = is_fresh(MATCH_DB), is_fresh(POOLS_F)
+            mfresh, pfresh, wfresh = is_fresh(MATCH_DB), is_fresh(POOLS_F), is_fresh(WORKS_DB)
             fresh = is_fresh(SEARCH_DB)
             dumps = lambda v: json.dumps(v, ensure_ascii=False)
             newp, tunes, old, was = [], [], {}, {}
@@ -2493,6 +2605,8 @@ def _add_albums(people, albums):
             os.utime(SEARCH_DB)
         if pfresh:
             os.utime(POOLS_F)
+        if wfresh:   # pochi dischi in piu': i loro autori sono gia' scritti nei brani
+            os.utime(WORKS_DB)
         if mfresh:
             m = sqlite3.connect(MATCH_DB, timeout=60)
             for a in todo:
