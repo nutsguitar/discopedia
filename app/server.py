@@ -9,6 +9,7 @@ import queue
 import hashlib
 from recdates import recordings
 import matching
+import lineup
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "catalog.sqlite")
@@ -637,33 +638,43 @@ def api_album(p):
         return None
     cr = q("""SELECT c.person, c.kind, c.role, c.cat, c.tracks, p.name, p.instrument FROM credit c
               LEFT JOIN person p ON p.id=c.person WHERE c.album=?""", aid)
+    tr = q("SELECT pos,title,dur,composers,norm FROM track WHERE album=? ORDER BY n", aid)
+    for i, t in enumerate(tr):
+        t["i"] = i
+        t["composers"] = [clean(x) for x in J(t["composers"], [])]
+        if lineup.spoken(t["title"]):     # presentazioni, applausi: non c'e' un brano da aprire
+            t["norm"], t["v"] = "", 0
+            t["sp"] = 2 if lineup.MUSIC.search(t["title"]) else 1     # 2 = si parla sopra la musica
+        elif t.get("norm"):
+            tu = one("SELECT composers, n FROM tune WHERE norm=?", t["norm"])
+            t["v"] = tu["n"] if tu else 0
+            if not t["composers"] and tu and not lineup.generic(t["norm"], t["title"]):
+                t["composers"] = J(tu["composers"], [])
+    lineup.headings(tr)
+    lineup.head_dates(tr, a["year"])
+    pertrack = lineup.assign([c for c in cr if c["kind"] == "musician"], tr, POSITIONS.get(aid))
     mus, staff = {}, []
     for c in cr:
         if c["kind"] in ("leader", "musician") and c["person"] not in glead():
-            m = mus.setdefault(c["person"], {"id": c["person"], "n": clean(c["name"]), "r": [], "cat": c["instrument"] or "", "lead": False})
+            m = mus.setdefault(c["person"], {"id": c["person"], "n": clean(c["name"]), "r": [], "c": [], "cat": c["instrument"] or "", "lead": False})
             if c["kind"] == "leader":
                 m["lead"] = True
-            elif c["role"] and c["role"] not in m["r"]:
-                m["r"].append(c["role"] + (" (" + c["tracks"] + ")" if c["tracks"] else ""))
+            elif c["role"]:
+                txt = c["role"] + (" (" + c["tracks"] + ")" if c["tracks"] else "")
+                if txt not in m["r"]:
+                    m["r"].append(txt)
+                    m["c"].append({"r": c["role"], "k": c["k"], **({"u": c["u"]} if c["u"] else {}), **({"out": 1} if c["out"] else {})})
                 if c["cat"]:
                     m["cat"] = c["cat"]
         elif c["kind"] in ("producer", "engineer", "arranger", "conductor"):
             staff.append({"id": c["person"], "n": clean(c["name"]), "r": c["role"], "k": c["kind"]})
-    tr = q("SELECT pos,title,dur,composers,norm FROM track WHERE album=? ORDER BY n", aid)
-    for t in tr:
-        t["composers"] = [clean(x) for x in J(t["composers"], [])]
-        if t.get("norm"):
-            tu = one("SELECT composers, n FROM tune WHERE norm=?", t["norm"])
-            t["v"] = tu["n"] if tu else 0
-            if not t["composers"] and tu:
-                t["composers"] = J(tu["composers"], [])
     tr, extra = split_reissue(a, tr)
     return {"id": a["id"], "t": atitle(a), "y": a["year"], "ry": 1 if a.get("ed") else 0, "released": a["released"], "leaders": leaders_of(a["leaders"]),
             "label": a["label"], "catno": a["catno"], "country": a["country"], "styles": J(a["styles"], []),
             "versions": a["versions"], "studios": J(a["studios"], []), "recorded": J(a["recorded"], []),
             "sessions": J(a.get("sessions"), []), **rec_info(a), "notes": a["notes"], "cv": a.get("cover"), "covers": J(a.get("covers"), []),
             "partial": a["id"] in PARTIAL, "mbid": a.get("mbid"), "discogs": ("https://www.discogs.com/master/" + a["id"][1:]) if a["id"][0] == "m" else ("https://www.discogs.com/release/" + a["id"][1:]),
-            "musicians": sorted(mus.values(), key=lambda m: (not m["lead"])), "staff": staff, "tracks": tr, "extra": extra,
+            "musicians": sorted(mus.values(), key=lambda m: (not m["lead"])), "staff": staff, "tracks": tr, "extra": extra, "pertrack": bool(pertrack),
             "single": is_single(a), "parent": parent_album(a) if is_single(a) else None}
 
 def collabs(pid):
@@ -1322,11 +1333,13 @@ def pextra(pid):
     r = local.pp.execute("SELECT * FROM p WHERE id=?", (pid,)).fetchone()
     return dict(r) if r else {}
 
+POSITIONS = {}   # da extra.json: dischi con i crediti numerati su un'altra edizione, corrispondenza controllata a mano
 ABOUT, PARTIAL = {}, set()   # da extra.json: siti, social e foto controllati a mano; dischi di cui non si conosce tutta la formazione
 def load_about():
     try:
         X = json.load(open(os.path.join(HERE, "extra.json"), encoding="utf-8"))
         ABOUT.update({int(k): v for k, v in X.get("about", {}).items()})
+        POSITIONS.update({k: v["map"] for k, v in X.get("positions", {}).items()})
         PARTIAL.update(a["id"] for a in X["albums"] if a.get("partial"))
     except (OSError, ValueError, KeyError) as e:
         print("Siti e foto controllati a mano non caricati:", e, flush=True)
@@ -1848,15 +1861,14 @@ def norm_title(t):
 
 def api_tunes(p):
     s = norm_title((p.get("q") or [""])[0])
-    junk = "('untitled','intro','outro','introduction','interlude','medley','blues','theme','unknown','untitled track','closing theme','opening theme','announcement','talk','improvisation','prelude','finale','coda','jam','bonus track','hidden track','silence')"
     if len(s) < 2:
-        res = q("SELECT * FROM tune WHERE norm NOT IN %s ORDER BY n DESC LIMIT 60" % junk)
+        res = [r for r in q("SELECT * FROM tune ORDER BY n DESC LIMIT 120") if not lineup.generic(r["norm"])][:60]
         for r in res:
             r["composers"] = J(r["composers"], [])
         return {"tunes": res}
-    res = [r for r in (one("SELECT * FROM tune WHERE norm=?", i) for i in fts("ft", "norm", s, 40)) if r]
+    res = [r for r in (one("SELECT * FROM tune WHERE norm=?", i) for i in fts("ft", "norm", s, 40)) if r and not lineup.spoken(r["title"])]
     for r in res:
-        r["composers"] = J(r["composers"], [])
+        r["composers"] = [] if lineup.generic(r["norm"]) else J(r["composers"], [])
     return {"tunes": res}
 
 def api_tune(p):
@@ -1864,7 +1876,7 @@ def api_tune(p):
     tu = one("SELECT * FROM tune WHERE norm=?", n)
     if not tu:
         return None
-    tu["composers"] = J(tu["composers"], [])
+    tu["composers"] = [] if lineup.generic(n, tu["title"]) else J(tu["composers"], [])
     rows = q("""SELECT DISTINCT a.*, t.title tt, t.dur FROM track t JOIN album a ON a.id=t.album
                 WHERE t.norm=? AND a.comp=0 ORDER BY a.year IS NULL, a.year, a.versions DESC LIMIT 4000""", n)
     seen, out = set(), []
