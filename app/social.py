@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS sess(tok TEXT PRIMARY KEY, uid INTEGER, created INTEG
 CREATE TABLE IF NOT EXISTS follow(a INTEGER, b INTEGER, status TEXT, ts INTEGER, seen INTEGER DEFAULT 0, PRIMARY KEY(a,b));
 CREATE TABLE IF NOT EXISTS lib(uid INTEGER, album TEXT, card TEXT, ts INTEGER, PRIMARY KEY(uid,album));
 CREATE TABLE IF NOT EXISTS pl(uid INTEGER PRIMARY KEY, data TEXT, ts INTEGER);
+CREATE TABLE IF NOT EXISTS art(uid INTEGER PRIMARY KEY, data TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS msg(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, text TEXT, ts INTEGER, read INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS fb(id INTEGER PRIMARY KEY, uid INTEGER, kind TEXT, data TEXT, status TEXT DEFAULT 'new', res TEXT, ip TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS block(a INTEGER, b INTEGER, PRIMARY KEY(a,b));
@@ -321,7 +322,7 @@ def delete_account(me, b):
         raise Err("badconfirm", 403)
     for sql in ("DELETE FROM follow WHERE a=? OR b=?", "DELETE FROM msg WHERE a=? OR b=?", "DELETE FROM block WHERE a=? OR b=?"):
         run(sql, me, me)
-    for sql in ("DELETE FROM lib WHERE uid=?", "DELETE FROM event WHERE uid=?", "DELETE FROM sess WHERE uid=?", "UPDATE fb SET uid=NULL WHERE uid=?", "DELETE FROM user WHERE id=?"):
+    for sql in ("DELETE FROM lib WHERE uid=?", "DELETE FROM pl WHERE uid=?", "DELETE FROM art WHERE uid=?", "DELETE FROM event WHERE uid=?", "DELETE FROM sess WHERE uid=?", "UPDATE fb SET uid=NULL WHERE uid=?", "DELETE FROM user WHERE id=?"):
         run(sql, me)
     return {"ok": True, "_logout": True}
 
@@ -683,8 +684,27 @@ def photo(uid):
     r = one("SELECT photo FROM user WHERE id=?", uid)
     return r and r["photo"]
 
+def arts_sync(me, b):
+    """Artisti salvati: privati, uniti fra i dispositivi come le playlist (vince la modifica piu' recente)."""
+    need(me)
+    def clean(a):
+        try:
+            return {"id": int(a["id"]), "n": str(a.get("n") or "")[:120], "i": str(a.get("i") or "")[:8], "u": int(a.get("u") or 0), "del": bool(a.get("del"))}
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None
+    r = one("SELECT data FROM art WHERE uid=?", me)
+    old = json.loads(r["data"]) if r else []
+    have = {a["id"]: a for a in old}
+    for a in filter(None, map(clean, (b.get("arts") or [])[:5000])):
+        if a["id"] not in have or a["u"] > have[a["id"]]["u"]:
+            have[a["id"]] = a
+    out = sorted(have.values(), key=lambda a: -a["u"])[:5000]
+    if out != old:
+        run("INSERT OR REPLACE INTO art VALUES(?,?,?)", me, json.dumps(out, ensure_ascii=False), now())
+    return {"arts": out}
+
 GET = {"checkname": checkname, "me": api_me, "user": user, "people": people, "find": find, "suggest": suggest, "feed": feed,
        "fblist": fblist, "common": common, "convos": convos, "thread": thread}
 POST = {"sendcode": sendcode, "verify": verify, "signup": signup, "logout": logout, "profile": profile, "delete": delete_account,
         "follow": follow, "unfollow": unfollow, "accept": accept, "decline": decline, "block": block,
-        "unblock": unblock, "report": report, "lib": lib_sync, "send": send, "pls": pls_sync, "fb": fb, "fbdo": fbdo}
+        "unblock": unblock, "report": report, "lib": lib_sync, "send": send, "pls": pls_sync, "arts": arts_sync, "fb": fb, "fbdo": fbdo}
