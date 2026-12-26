@@ -1093,75 +1093,113 @@ def apple_page_photo(apple_id, ours=None):
         return None
     if ours is not None:
         page = nkey(re.sub(r"<[^>]+>", " ", h))
-        if not any(len(nkey(o)) >= 5 and nkey(o) in page for o in ours):
+        if not any(len(nkey(o)) >= 8 and nkey(o) in page for o in ours):
             return None
     return url
 
-def spotify_photo(pid, name):
-    """Foto profilo Spotify, dal collegamento MusicBrainz (solo immagini artista, mai copertine)."""
-    pe = person_full(pid) or {}
-    if not pe.get("spotify"):
-        return None
-    try:
-        h = http_text("https://open.spotify.com/artist/%s" % pe["spotify"])
-    except urllib.error.HTTPError as e:
-        if e.code in (403, 429, 503):
-            raise NetBusy()
-        return None
-    m = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', h) or re.search(r'<meta[^>]+content="([^"]+)"[^>]+property="og:image"', h)
-    u = m.group(1) if m else ""
-    return u if "i.scdn.co/image/ab6761610000" in u else None
-
 def apple_photo(pid, name):
     pe = person_full(pid) or {}
+    ours = [t for t in our_titles(pid) if tkey(t) not in _COMMON_T and tkey(t) != tkey(name)]
     if pe.get("apple"):
-        return apple_page_photo(pe["apple"])  # collegamento verificato da MusicBrainz
+        ph = apple_page_photo(pe["apple"], ours)
+        if ph:
+            return ph
     try:
         res = http_json("https://itunes.apple.com/search?entity=musicArtist&limit=10&term=" + urllib.parse.quote(name)).get("results", [])
     except urllib.error.HTTPError as e:
         if e.code in (403, 429, 503):
             raise NetBusy()
         return None
-    ours = our_titles(pid)
     for a in [x for x in res if nkey(x.get("artistName")) == nkey(name)][:3]:
         ph = apple_page_photo(a["artistId"], ours)
         if ph:
             return ph
     return None
 
-def deezer_portrait(a):
-    """La foto Deezer di un artista, solo se e' un ritratto: chi non ne ha caricato uno si ritrova la copertina di un suo disco."""
-    u = (a or {}).get("picture_xl") if isinstance(a, dict) else None
-    m = re.search(r"/artist/([0-9a-f]+)/", u or "")
-    if not m:
-        return None
-    path = "artist/%s/albums?limit=200" % a["id"]
+def tkey(x):
+    """Titolo ridotto a lettere e cifre, in qualunque alfabeto."""
+    x = unicodedata.normalize("NFKD", re.sub(r"\(.*?\)|\[.*?\]", " ", x or "")).casefold()
+    return "".join(c for c in x if c.isalnum())
+
+_COMMON_T = {tkey(x) for x in ("Solo", "Live", "Reflections", "Greatest Hits", "The Best Of", "Best Of", "Christmas", "Christmas Songs", "Collection", "The Collection", "Anthology", "Duets", "Trio", "Quartet",
+                               "Home", "Changes", "Dreams", "Together", "Untitled", "Singles", "Remixes", "Blue", "Love", "Unplugged", "The Album", "Portrait", "First Album", "Debut")}
+def same_artist(name, ours, theirs):
+    """Quanti dischi della loro pagina sono anche nostri: 0 se non bastano a dire che e' la stessa persona e non un omonimo."""
+    skip = _COMMON_T | {tkey(name), ""}
+    a, b = {tkey(x) for x in ours} - skip, {tkey(x) for x in theirs} - skip
+    exact = a & b
+    near = {y for y in b - exact if len(y) >= 8 and any(len(x) >= 8 and (x.startswith(y) or y.startswith(x)) for x in a)}
+    n = len(exact) + len(near)
+    if n == 1 and not (exact and (len(b) <= 10 or len(next(iter(exact))) >= 8)):   # un solo titolo corto in una pagina lunga puo' essere un caso
+        return 0
+    return n
+
+def deezer_albums(i):
+    out, path = [], "artist/%s/albums?limit=200" % i
     for _ in range(5):
         d = deezer(path)
         if "data" not in d:
-            raise NetBusy()   # senza l'elenco dei dischi non si puo' escludere una copertina
-        if any(x.get("md5_image") == m.group(1) for x in d["data"]):
-            return None
+            if (d.get("error") or {}).get("code") == 800:   # pagina che non esiste piu'
+                break
+            raise NetBusy()   # senza l'elenco dei dischi non si puo' escludere una copertina o un omonimo
+        out += d["data"]
         if not d.get("next"):
             break
         path = d["next"].split("api.deezer.com/", 1)[-1]
-    return u
+    return out
 
 def deezer_photo(pid, name):
-    """Foto artista da Deezer: dal collegamento MusicBrainz, oppure cercata e accettata solo se ha un nostro album con lo stesso titolo."""
-    pe = person_full(pid) or {}
+    """Foto artista da Deezer, solo dalla pagina che ha i nostri stessi dischi. Neanche il collegamento di MusicBrainz basta:
+    Deezer divide le pagine degli omonimi, e il vecchio indirizzo puo' essere rimasto all'altro (Barry Harris)."""
+    pe, ours = person_full(pid) or {}, our_titles(pid)
+    best, seen, linked = (0, None), set(), None
+    def look(c):
+        """Guarda i dischi di una pagina; restituisce la sua foto, se e' un ritratto."""
+        nonlocal best
+        if not c or not c.get("id") or c["id"] in seen:
+            return
+        seen.add(c["id"])
+        albs = deezer_albums(c["id"])
+        n = same_artist(name, ours, [x.get("title") for x in albs])
+        u = c.get("picture_xl") or ""
+        m = re.search(r"/artist/([0-9a-f]+)/", u)
+        # chi non ha caricato un ritratto si ritrova la copertina di un suo disco: si scarta
+        u = u if m and not any(x.get("md5_image") == m.group(1) for x in albs) else None
+        if n > best[0]:
+            best = (n, u)
+        return u
     if pe.get("deezer"):
-        return deezer_portrait(deezer("artist/%s" % pe["deezer"]))
-    ours = our_titles(pid)
-    cands = [c for c in (deezer("search/artist?limit=10&q=" + urllib.parse.quote(name)).get("data") or [])
-             if nkey(c.get("name")) == nkey(name) and c.get("picture_xl") and "/artist//" not in c["picture_xl"]]
-    for c in cands[:3]:
-        albs = deezer("artist/%d/albums?limit=200" % c["id"]).get("data") or []
-        if any(title_ok(o, x.get("title")) for o in ours for x in albs):
-            ph = deezer_portrait(c)
-            if ph:
-                return ph
-    return None
+        linked = look(deezer("artist/%s" % pe["deezer"]))
+    if best[0] < 2:
+        same = [c for c in (deezer("search/artist?limit=25&q=" + urllib.parse.quote(name)).get("data") or []) if tkey(c.get("name")) == tkey(name)]
+        for c in same[:3]:
+            look(c)
+        # nessun disco in comune (titoli scritti in un altro modo): la pagina collegata vale solo se di quel nome ce n'e' uno solo, su Deezer e nel catalogo
+        if not best[0] and linked and not [c for c in same if str(c["id"]) != str(pe["deezer"])] and not namesakes(pid, name):
+            return linked
+    return best[1]
+
+def namesakes(pid, name):
+    """Altre persone del catalogo con lo stesso nome."""
+    return [i for i in fts("fp", "pid", name, 80) if i != pid and i not in glead() and tkey(pname(i)) == tkey(name)]
+
+def find_photo(pid, name):
+    """Il ritratto dalle fonti musicali -> (indirizzo, qualcuno non ha risposto)."""
+    busy = False
+    for f in (apple_photo, deezer_photo):
+        try:
+            u = f(pid, name)
+            if u:
+                return u, False
+        except NetBusy:
+            busy = True
+        except urllib.error.HTTPError as e:
+            busy = busy or e.code in (403, 429) or e.code >= 500
+        except (urllib.error.URLError, OSError):
+            busy = True
+        except Exception as e:
+            print("Foto di %s (%s): %r" % (name, f.__name__, e), flush=True)
+    return None, busy
 
 # ---------------------------------------------------------------- copertine tenute sul server
 IMG_DIR = os.path.join(HERE, "imgcache")
@@ -1457,8 +1495,8 @@ def api_web(p):
         pe = person_full(pid)
         if (pe.get("qid"), pe.get("wikiurl")) != had:   # ora si sa quale voce leggere: foto e bio si rifanno
             for lg in ("it", "en", "es"):
-                WCACHE.pop("v7|%d|%s" % (pid, lg), None)
-            cache_del(["v7|%d|%s" % (pid, lg) for lg in ("it", "en", "es")])
+                WCACHE.pop("v8|%d|%s" % (pid, lg), None)
+            cache_del(["v8|%d|%s" % (pid, lg) for lg in ("it", "en", "es")])
     return {"links": pe["links"], "more": (pe.get("qid"), pe.get("wikiurl")) != had}
 
 class _SafeRedirect(urllib.request.HTTPRedirectHandler):
@@ -1686,16 +1724,18 @@ def _wiki(p):
     pe = person_full(pid) if pid else None
     if not pe:
         return None
-    key, old = "v7|%d|%s" % (pid, lang), "v6|%d|%s" % (pid, lang)
+    key, old = "v8|%d|%s" % (pid, lang), "v7|%d|%s" % (pid, lang)
     if key in WCACHE and time.time() < WAGAIN.get(key, float("inf")):
         return WCACHE[key]
     local.wikibusy = False
     hit = cache_get(key)
     if hit is None:
-        o = None if (cache_get("web1|%d" % pid) or {}).get("qid") else cache_get(old)
-        if o and o.get("img") and "dzcdn.net" not in o["img"] and (   # le foto Deezer salvate prima potevano essere copertine
-                (o.get("x") and (o.get("src") == "wikipedia" and o.get("lang") == lang or not (pe.get("qid") or pe.get("wikiurl")))) or not (pe.get("profile") or pe.get("wikiurl"))):
-            hit = o
+        hit = cache_get(old)
+        if hit and re.search(r"dzcdn\.net|scdn\.co|mzstatic\.com", hit.get("img") or ""):   # foto salvata senza il controllo sugli omonimi: si rifa' solo quella
+            u, busy = find_photo(pid, clean(pe["name"]))
+            hit = dict(hit, img=u) if u else None
+            if u:
+                cache_put(key, hit)
     if hit is not None:
         WCACHE[key] = hit or None
         return hit or None
@@ -1750,20 +1790,8 @@ def _wiki(p):
             img = (summ.get("originalimage") or summ.get("thumbnail") or {}).get("source")
     elif pe.get("profile"):
         res = {"x": pe["profile"], "u": "https://www.discogs.com/artist/%d" % pid, "src": "discogs", "lang": "en"}
-    best, busy = None, local.wikibusy
-    for f in (apple_photo, spotify_photo, deezer_photo):
-        try:
-            best = f(pid, name)
-        except NetBusy:
-            busy = True
-        except urllib.error.HTTPError as e:
-            busy = busy or e.code in (403, 429) or e.code >= 500
-        except (urllib.error.URLError, OSError):
-            busy = True
-        except Exception:
-            pass
-        if best:
-            break
+    best, busy = find_photo(pid, name)
+    busy = busy or local.wikibusy
     if best:
         img = best
     elif img:
