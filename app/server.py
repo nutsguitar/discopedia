@@ -408,8 +408,12 @@ def warmup():
     run_build()
     prewarm()
 
+def typed(p):
+    """Il testo cercato. Le tastiere dei telefoni scrivono l'apostrofo curvo: va letto come quello dei titoli."""
+    return re.sub("[\u2018\u2019\u201b\u0060\u00b4\u02bc]", "'", (p.get("q") or [""])[0]).strip()
+
 def api_search(p):
-    s = (p.get("q") or [""])[0].strip()
+    s = typed(p)
     if len(s) < 2:
         return {"albums": [], "people": []}
     al = [a for a in (one("SELECT * FROM album WHERE id=?", i) for i in fts("fa", "aid", s, 30)) if a]
@@ -1954,13 +1958,127 @@ def tune_authors(r):
         r["many"] = 1
     return r
 
+BYW = {"di", "by", "de", "da", "con", "with"}
+
+def song_artists(ws):
+    """Come dividere 'on the roof tom harrell' in artista e brano: -> (id, nome, parole del titolo, solo titolo esatto)."""
+    out = []
+    for k in range(min(4, len(ws) - 1), 0, -1):     # prima i nomi piu' lunghi
+        for who, tw in ((ws[:k], ws[k:]), (ws[-k:], ws[:-k])):
+            if len(tw) > 1 and tw[-1] in BYW:
+                tw = tw[:-1]
+            if all(w in STOPW or len(w) < 2 for w in tw):
+                continue
+            if len(who) > 1 and who[0] == "the":     # 'the adverts' = 'adverts'
+                who = who[1:]
+            solo = len(who) == 1
+            found = [person_named(who)]
+            if solo and len(who[0]) > 2 and who[0] not in STOPW:     # nome d'arte di una parola sola: Bjork, Radiohead
+                found += [{"id": x["id"], "n": clean(x["name"])} for x in people_named(who[0], 25) if _words(clean(x["name"])) in (who, ["the"] + who) and (x["n_albums"] or 0) >= 2][:1]
+            out += [(x["id"], x["n"], tw, solo) for x in found if x]
+    if not out:                                     # nome scritto con una svista: 'tom harrel'
+        for k in range(min(4, len(ws) - 1), 1, -1):
+            for who, tw in ((ws[:k], ws[k:]), (ws[-k:], ws[:-k])):
+                x = None if all(w in STOPW or len(w) < 2 for w in tw) else _person_near(" ".join(who))
+                if x:
+                    out.append((x["id"], x["n"], tw[:-1] if len(tw) > 1 and tw[-1] in BYW else tw, False))
+    return list({(x[0], *x[2]): x for x in reversed(out)}.values())[::-1][:5]
+
+def plays_on(pid, aid, n):
+    """Questa persona suona nel brano n del disco? True, False o None se la fonte non lo chiarisce."""
+    tr = q("SELECT n,pos,title,dur FROM track WHERE album=? ORDER BY n", aid)
+    cr = q("SELECT person,kind,tracks FROM credit WHERE album=? AND kind IN ('leader','musician')", aid)
+    mus = [c for c in cr if c["kind"] == "musician"]
+    lineup.assign(mus, tr, POSITIONS.get(aid))
+    mine = [c for c in mus if c["person"] == pid]
+    if not mine or any(c["person"] == pid and c["kind"] == "leader" for c in cr) or any(c["k"] is None for c in mine):
+        return True
+    if any(tr[i]["n"] == n for c in mine for i in c["k"]):
+        return True
+    return None if any(c["u"] for c in mine) else False
+
+def songs_of(pid, tw, exact):
+    """I brani con queste parole nel titolo nei dischi di una persona, ognuno con i suoi album."""
+    want = norm_title(" ".join(tw))
+    norms = list(dict.fromkeys(([want] if want else []) + ([] if exact else fts("ft", "norm", " ".join(tw), 300))))
+    tot = {n: r["n"] or 0 for n in norms for r in [one("SELECT n FROM tune WHERE norm=?", n)] if r}
+    if not tot:
+        return []
+    mine = {r["album"] for r in q("SELECT DISTINCT album FROM credit WHERE person=? AND kind IN ('leader','musician') AND comp=0", pid)}
+    rows = []
+    if len(norms) < 300 and sum(tot.values()) < 4 * len(mine) + 500:     # si parte da dove c'e' meno da leggere
+        for n in tot:
+            rows += [r for r in q("SELECT album,n,title,norm FROM track WHERE norm=?", n) if r["album"] in mine]
+    else:
+        for a in mine:
+            rows += q("SELECT album,n,title,norm FROM track WHERE album=?", a)
+    songs = {}
+    for r in rows:
+        if not r["norm"] or lineup.spoken(r["title"]):
+            continue
+        if r["norm"] != want:
+            t = _words((r["title"] or "").replace("\u2019", "'"))
+            if exact or not all(w in t for w in tw[:-1]) or not any(x.startswith(tw[-1]) for x in t):
+                continue
+        songs.setdefault(r["norm"], {}).setdefault(r["album"], r)
+    out = []
+    for norm, on in sorted(songs.items(), key=lambda x: (x[0] != want, -len(x[1]), x[0]))[:12]:
+        al = [a for a in (one("SELECT * FROM album WHERE id=?", i) for i in list(on)[:400]) if a]
+        al.sort(key=lambda a: ('"Unofficial Release"' in (a.get("formats") or ""), is_single(a), a["year"] is None, a["year"] or 0, -(a["versions"] or 0)))
+        cards, no, seen = [], 0, set()
+        for a in al:
+            twin = (norm_title(atitle(a)), a["year"], a["leaders"])
+            if twin in seen:     # lo stesso disco schedato due volte
+                no += 1
+                continue
+            seen.add(twin)
+            if len(cards) >= 20:
+                break
+            ok = plays_on(pid, a["id"], on[a["id"]]["n"])
+            if ok is False:     # e' sul disco, ma questo brano lo suonano altri
+                no += 1
+                continue
+            cards.append(dict(album_card(a), **({} if ok else {"u": 1})))
+        if cards:
+            cards.sort(key=lambda c: "u" in c)
+            out.append({"norm": norm, "title": on[al[0]["id"]]["title"], "n": len(on) - no, "albums": cards})
+    return out
+
+def find_songs(s):
+    """'on the roof tom harrell' -> il brano e gli album di quell'artista in cui si trova."""
+    ws = _words(s)
+    if not 2 <= len(ws) <= 14 or person_named(ws):
+        return {}
+    r = one("SELECT n FROM tune WHERE norm=?", norm_title(s))
+    whole = (r["n"] or 0) if r else 0
+    for pid, name, tw, exact in song_artists(ws):
+        if exact and whole >= 10:     # 'blue monk' e' gia' un titolo: non cercare "blue" di Monk
+            continue
+        hits = songs_of(pid, tw, exact)
+        if hits and (not whole or whole < (one("SELECT n FROM tune WHERE norm=?", hits[0]["norm"]) or {"n": 0})["n"]):
+            return {"by": {"id": pid, "n": name}, "songs": hits, "exact": int(hits[0]["norm"] == norm_title(" ".join(tw)))}
+    return {}
+
 def api_tunes(p):
-    s = norm_title((p.get("q") or [""])[0])
+    raw = typed(p)
+    s = norm_title(raw)
     if len(s) < 2:
         res = [r for r in q("SELECT * FROM tune ORDER BY n DESC LIMIT 120") if not lineup.generic(r["norm"])][:60]
         return {"tunes": [tune_authors(r) for r in res]}
-    res = [r for r in (one("SELECT * FROM tune WHERE norm=?", i) for i in fts("ft", "norm", s, 40)) if r and not lineup.spoken(r["title"])]
-    return {"tunes": [tune_authors(r) for r in res]}
+    # il titolo esatto va sempre per primo, anche se e' raro; "water's edge" su qualche disco e' scritto "waters edge"
+    joined = norm_title(raw.replace("'", ""))
+    names = [s, joined] + fts("ft", "norm", s, 40) + (fts("ft", "norm", joined, 10) if joined != s else [])
+    res = [r for r in (one("SELECT * FROM tune WHERE norm=?", i) for i in list(dict.fromkeys(names))) if r and not lineup.spoken(r["title"])]
+    out = {"tunes": [tune_authors(r) for r in res[:40]]}
+    if res and res[0]["norm"] in (s, joined):     # il primo e' proprio il titolo cercato, e non un musicista piu' noto del brano
+        who = person_named(_words(raw))
+        if not who or (one("SELECT n_albums n FROM person WHERE id=?", who["id"])["n"] or 0) < (res[0]["n"] or 0):
+            out["top"] = 1
+    try:
+        out.update(find_songs(raw))
+    except sqlite3.Error:
+        check_time()
+    return out
 
 def api_tune(p):
     n = p["n"][0]
@@ -1969,8 +2087,9 @@ def api_tune(p):
         return None
     tune_authors(tu)
     T = None if lineup.generic(n, tu["title"]) else title_works(n)
-    rows = q("""SELECT DISTINCT a.*, t.title tt, t.dur, t.composers co FROM track t JOIN album a ON a.id=t.album
-                WHERE t.norm=? AND a.comp=0 ORDER BY a.year IS NULL, a.year, a.versions DESC LIMIT 4000""", n)
+    sql = """SELECT DISTINCT a.*, t.title tt, t.dur, t.composers co FROM track t JOIN album a ON a.id=t.album
+             WHERE t.norm=? AND a.comp%s0 ORDER BY a.year IS NULL, a.year, a.versions DESC LIMIT 4000"""
+    rows = q(sql % "=", n) or q(sql % "<>", n)     # brani usciti solo su raccolte: si mostrano quelle
     seen, out = set(), []
     for r in rows:
         if r["id"] in seen:
