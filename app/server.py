@@ -139,6 +139,15 @@ def split_reissue(a, tr):
         return tr, tail
     return keep, extra + tail
 
+LP_ERA = 1962
+def early_lp(a):
+    """Un LP dei primi anni che raccoglie i 78 giri o i 10 pollici di un artista (Dexter Rides Again, Dig): Discogs lo segna
+    come raccolta, ma per chi lo cerca e' l'album. I best of piu' recenti e le raccolte di artisti vari restano raccolte."""
+    if not (a.get("comp") and a.get("year") and a["year"] <= LP_ERA and 1 <= len(real_leaders(a.get("leaders"))) <= 3):
+        return False
+    media = {f.get("n") for f in J(a.get("formats"), [])}
+    return not media or bool(media & {"Vinyl", "Shellac"})     # un CD "del 1950" ha solo l'anno sbagliato
+
 def parent_rows(a):
     """Per un singolo: gli album dello stesso leader da cui viene, dal piu' vicino nel tempo.
     Devono contenere entrambi i lati; se dell'altro lato non c'e' traccia, l'album deve essere uscito subito dopo."""
@@ -719,7 +728,9 @@ def api_artist(p):
     if not pe:
         return None
     rows = q("""SELECT DISTINCT a.*, c.kind FROM credit c JOIN album a ON a.id=c.album
-                WHERE c.person=? AND c.kind IN ('leader','musician') AND (c.comp=0 OR ?) ORDER BY a.year IS NULL, a.year""", pid, 1 if allc else 0)
+                WHERE c.person=? AND c.kind IN ('leader','musician') AND (c.comp=0 OR ? OR a.year<=?) ORDER BY a.year IS NULL, a.year""", pid, 1 if allc else 0, LP_ERA)
+    if not allc:
+        rows = [r for r in rows if not r["comp"] or r["kind"] == "leader" and early_lp(r)]
     led, side, seen = [], [], set()
     boot = (p.get("boot") or ["0"])[0] == "1"
     nboot = 0
@@ -2012,14 +2023,18 @@ def song_artists(ws):
                     out.append((x["id"], x["n"], tw[:-1] if len(tw) > 1 and tw[-1] in BYW else tw, False))
     return list({(x[0], *x[2]): x for x in reversed(out)}.values())[::-1][:5]
 
-def plays_on(pid, aid, n):
+def plays_on(pid, a, n):
     """Questa persona suona nel brano n del disco? True, False o None se la fonte non lo chiarisce."""
+    aid = a["id"]
     tr = q("SELECT n,pos,title,dur FROM track WHERE album=? ORDER BY n", aid)
     cr = q("SELECT person,kind,tracks FROM credit WHERE album=? AND kind IN ('leader','musician')", aid)
     mus = [c for c in cr if c["kind"] == "musician"]
     lineup.assign(mus, tr, POSITIONS.get(aid))
     mine = [c for c in mus if c["person"] == pid]
-    if not mine or any(c["person"] == pid and c["kind"] == "leader" for c in cr) or any(c["k"] is None for c in mine):
+    if a["comp"] and [x[0] for x in real_leaders(a["leaders"])] != [pid]:     # raccolta di piu' artisti: serve l'indicazione del brano
+        if not mine or any(c["k"] is None for c in mine):
+            return None
+    elif not mine or any(c["person"] == pid and c["kind"] == "leader" for c in cr) or any(c["k"] is None for c in mine):
         return True
     if any(tr[i]["n"] == n for c in mine for i in c["k"]):
         return True
@@ -2032,7 +2047,7 @@ def songs_of(pid, tw, exact):
     tot = {n: r["n"] or 0 for n in norms for r in [one("SELECT n FROM tune WHERE norm=?", n)] if r}
     if not tot:
         return []
-    mine = {r["album"] for r in q("SELECT DISTINCT album FROM credit WHERE person=? AND kind IN ('leader','musician') AND comp=0", pid)}
+    mine = {r["album"] for r in q("SELECT DISTINCT album FROM credit WHERE person=? AND kind IN ('leader','musician')", pid)}
     rows = []
     if len(norms) < 300 and sum(tot.values()) < 4 * len(mine) + 500:     # si parte da dove c'e' meno da leggere
         for n in tot:
@@ -2050,26 +2065,29 @@ def songs_of(pid, tw, exact):
                 continue
         songs.setdefault(r["norm"], {}).setdefault(r["album"], r)
     out = []
-    for norm, on in sorted(songs.items(), key=lambda x: (x[0] != want, -len(x[1]), x[0]))[:12]:
+    for norm, on in sorted(songs.items(), key=lambda x: (x[0] != want, -len(x[1]), x[0]))[:8]:
         al = [a for a in (one("SELECT * FROM album WHERE id=?", i) for i in list(on)[:400]) if a]
-        al.sort(key=lambda a: ('"Unofficial Release"' in (a.get("formats") or ""), is_single(a), a["year"] is None, a["year"] or 0, -(a["versions"] or 0)))
-        cards, no, seen = [], 0, set()
-        for a in al:
+        # album e LP dei primi anni, poi raccolte recenti, singoli e raccolte di piu' artisti
+        def shelf(a):
+            alone = [x[0] for x in real_leaders(a["leaders"])] == [pid]
+            return 4 if '"Unofficial Release"' in (a.get("formats") or "") else 2 if is_single(a) else 0 if not a["comp"] or early_lp(a) else 1 if alone else 3
+        al.sort(key=lambda a: (shelf(a), a["year"] is None, a["year"] or 0, -(a["versions"] or 0)))
+        cards, seen, more = [], set(), 0
+        for k, a in enumerate(al):
             twin = (norm_title(atitle(a)), a["year"], a["leaders"])
             if twin in seen:     # lo stesso disco schedato due volte
-                no += 1
                 continue
             seen.add(twin)
-            if len(cards) >= 20:
+            if k >= (80 if norm == want else 30):         # abbastanza: il resto non si controlla e il totale si dice "piu' di"
+                more = 1
                 break
-            ok = plays_on(pid, a["id"], on[a["id"]]["n"])
-            if ok is False:     # e' sul disco, ma questo brano lo suonano altri
-                no += 1
+            ok = plays_on(pid, a, on[a["id"]]["n"])
+            if ok is False or ok is None and a["comp"]:     # e' sul disco, ma questo brano lo suonano altri (o in una raccolta non si sa)
                 continue
-            cards.append(dict(album_card(a), **({} if ok else {"u": 1})))
+            cards.append(dict(album_card(a), **({} if ok else {"u": 1}), **({"k": 1} if a["comp"] and not early_lp(a) else {})))
         if cards:
             cards.sort(key=lambda c: "u" in c)
-            out.append({"norm": norm, "title": on[al[0]["id"]]["title"], "n": len(on) - no, "albums": cards})
+            out.append({"norm": norm, "title": on[al[0]["id"]]["title"], "n": len(cards), "albums": cards[:40], **({"more": 1} if more or len(on) > 400 else {})})
     return out
 
 def find_songs(s):
@@ -2116,21 +2134,30 @@ def api_tune(p):
     tune_authors(tu)
     T = None if lineup.generic(n, tu["title"]) else title_works(n)
     sql = """SELECT DISTINCT a.*, t.title tt, t.dur, t.composers co FROM track t JOIN album a ON a.id=t.album
-             WHERE t.norm=? AND a.comp%s0 ORDER BY a.year IS NULL, a.year, a.versions DESC LIMIT 4000"""
-    rows = q(sql % "=", n) or q(sql % "<>", n)     # brani usciti solo su raccolte: si mostrano quelle
+             WHERE t.norm=? AND %s ORDER BY a.year IS NULL, a.year, a.versions DESC LIMIT 4000"""
+    allc = (p.get("all") or ["0"])[0] == "1"
+    rows = q(sql % "1", n) if allc else [r for r in q(sql % ("(a.comp=0 OR a.year<=%d)" % LP_ERA), n) if not r["comp"] or early_lp(r)]
+    comps = one("SELECT count(DISTINCT a.id) n FROM track t JOIN album a ON a.id=t.album WHERE t.norm=? AND a.comp<>0", n)["n"]
+    if not allc:
+        if not rows:     # brani usciti solo su raccolte: si mostrano quelle
+            rows = q(sql % "1", n)
+        comps -= len({r["id"] for r in rows if r["comp"]})
     seen, out = set(), []
     for r in rows:
         if r["id"] in seen:
             continue
         seen.add(r["id"])
-        c = album_card(r); c["tt"] = r["tt"]; c["dur"] = r["dur"]
+        c = album_card(r)
+        if r["comp"] and not early_lp(r):
+            c["k"] = 1
+        c["tt"] = r["tt"]; c["dur"] = r["dur"]
         if T:
             c["w"], sure = T.pick([clean(x) for x in J(r["co"], [])], real_leaders(r["leaders"]))
             if c["w"] >= 0 and not sure:
                 c["mb"] = 1
         out.append(c)
     if not T:
-        return {"tune": tu, "versions": out, "works": []}
+        return {"tune": tu, "versions": out, "works": [], "comps": comps}
     n_of = {}
     for c in out:
         n_of[c["w"]] = n_of.get(c["w"], 0) + 1
@@ -2145,7 +2172,7 @@ def api_tune(p):
         ws.append({"w": -2, "c": [], "n": sum(n_of[i] for i in rest)})
     if -1 in n_of:
         ws.append({"w": -1, "c": [], "n": n_of[-1]})
-    return {"tune": tu, "versions": out, "works": ws}
+    return {"tune": tu, "versions": out, "works": ws, "comps": comps}
 
 def api_who(p):
     name = p["n"][0]
