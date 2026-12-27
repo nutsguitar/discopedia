@@ -12,6 +12,7 @@ from recdates import recordings
 import matching
 import lineup
 import works
+import aicheck
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "catalog.sqlite")
@@ -2483,7 +2484,15 @@ def post_same(b):
             to[k] = to[to[k]]
     return {"same": to}
 
-POSTS = {"match": post_match, "same": post_same}
+def known_name(n):
+    """C'e' un musicista del catalogo che si chiama proprio cosi'? Un nome che non si puo' confrontare vale come si'."""
+    k = nkey(n)
+    return not k or any(nkey(clean(x["name"])) == k for x in people_named(n, 40))
+
+def post_ai(b):
+    return aicheck.post_ai(b, known_name)
+
+POSTS = {"match": post_match, "same": post_same, "ai": post_ai}
 
 ROUTES = {"search": api_search, "album": api_album, "artist": api_artist, "pair": api_pair, "label": api_label, "home": api_home, "wiki": api_wiki, "constellation": api_constellation, "suggest": api_suggest, "tunes": api_tunes, "tune": api_tune, "who": api_who, "stars": api_stars, "links": api_links, "cover": api_cover, "libmeta": api_libmeta, "match": api_match, "config": api_config, "site": api_site, "web": api_web}
 
@@ -2913,6 +2922,7 @@ if __name__ == "__main__":
         print("Dischi aggiunti a mano non caricati:", e, flush=True)
     load_pools()
     threading.Thread(target=warmup, daemon=True).start()
+    threading.Thread(target=aicheck.worker, daemon=True).start()
     print("Discopedia: apri http://localhost:%d  (Ctrl+C per fermare)" % PORT)
     threading.Timer(1.0, lambda: webbrowser.open("http://localhost:%d" % PORT)).start()
     Server(("127.0.0.1", PORT), H).serve_forever()
